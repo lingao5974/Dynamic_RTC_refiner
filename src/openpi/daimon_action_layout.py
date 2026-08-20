@@ -1,0 +1,63 @@
+from __future__ import annotations
+
+DAIMON_ARM_JOINT_COLUMNS = ("joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6")
+DAIMON_STATE_GRIPPER_COLUMNS = ("gripper",)
+DAIMON_ACTION_GRIPPER_COLUMNS = ("gripper",)
+DAIMON_PACKAGED_ACTION_FORCE_COLUMNS = (
+    "sensor_right_fx",
+    "sensor_right_fy",
+    "sensor_right_fz",
+    "sensor_left_fx",
+    "sensor_left_fy",
+    "sensor_left_fz",
+)
+DAIMON_STATE_COLUMNS = DAIMON_ARM_JOINT_COLUMNS + DAIMON_STATE_GRIPPER_COLUMNS
+# Force channels may remain in packaged LeRobot rows for compatibility, but
+# they are ignored and are not policy action targets.
+DAIMON_ACTION_COLUMNS = DAIMON_STATE_COLUMNS
+DAIMON_PACKAGED_ACTION_COLUMNS = DAIMON_STATE_COLUMNS + DAIMON_PACKAGED_ACTION_FORCE_COLUMNS
+
+DAIMON_ARM_JOINT_DIM = len(DAIMON_ARM_JOINT_COLUMNS)
+DAIMON_STATE_DIM = len(DAIMON_STATE_COLUMNS)
+DAIMON_ACTION_DIM = len(DAIMON_ACTION_COLUMNS)
+
+# Backward-compatible aliases for utility scripts that treat the predicted
+# control vector as the canonical Daimon robot vector.
+DAIMON_ROBOT_COLUMNS = DAIMON_ACTION_COLUMNS
+DAIMON_ROBOT_DIM = DAIMON_ACTION_DIM
+
+FTP1_SINGLE_ARM_JOINT_DIM = 7
+FTP1_GRIPPER_HAND_SLOT_INDEX = 28
+
+# Bump this whenever the raw Daimon fields or their FTP1 slot mapping changes.
+DAIMON_ACTION_LAYOUT_VERSION = "left_arm_v8_relative_joint_gripper_no_force"
+
+
+def get_daimon_ftp1_layout_indices(
+    single_arm_action_rep_dim: int,
+    arm_side: str = "left",
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Return FTP1 indices for six arm joints and one shared gripper field."""
+    if arm_side == "right":
+        arm_start = 0
+    elif arm_side == "left":
+        arm_start = single_arm_action_rep_dim
+    else:
+        raise ValueError(f"arm_side must be 'left' or 'right', got {arm_side!r}")
+
+    arm_joint_start = arm_start + 9
+    hand_start = arm_joint_start + FTP1_SINGLE_ARM_JOINT_DIM
+    hand_end = arm_start + single_arm_action_rep_dim
+    hand_dim = hand_end - hand_start
+    if hand_dim < 1:
+        raise ValueError(
+            "single_arm_action_rep_dim must leave room for the gripper field: "
+            f"got {single_arm_action_rep_dim}"
+        )
+
+    # Preserve the original Daimon gripper position (slot 28) for the full 48D
+    # arm layout. Compact layouts use their final hand slot.
+    gripper_slot = min(FTP1_GRIPPER_HAND_SLOT_INDEX, hand_dim - 1)
+    joint_indices = tuple(range(arm_joint_start, arm_joint_start + DAIMON_ARM_JOINT_DIM))
+    gripper_indices = (hand_start + gripper_slot,)
+    return joint_indices, gripper_indices

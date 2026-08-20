@@ -1,0 +1,16 @@
+{
+    "daimon": {
+        "left_left_defm": {
+            "shape": [9, 1, 224, 224, 3],
+            "function_areas": [0],
+            "sensor": "daimon",
+            "type": "image"
+        },
+        "left_right_defm": {
+            "shape": [9, 1, 224, 224, 3],
+            "function_areas": [1],
+            "sensor": "daimon",
+            "type": "image"
+        }
+    }
+}

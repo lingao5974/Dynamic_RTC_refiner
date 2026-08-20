@@ -1,0 +1,41 @@
+cv2.imwrite(
+    "front_camera.png",
+    cv2.cvtColor(
+        np.clip(
+            ((observation.images["camera_front_rgb_0"][0].permute(1, 2, 0).detach().cpu().numpy() + 1.0) / 2.0) * 255.0,
+            0,
+            255,
+        ).astype("uint8"),
+        cv2.COLOR_RGB2BGR,
+    ),
+)
+
+
+cv2.imwrite(
+    "left_camera.png",
+    cv2.cvtColor(
+        np.clip(
+            ((observation.images["camera_left_rgb_0"][0].permute(1, 2, 0).detach().cpu().numpy() + 1.0) / 2.0) * 255.0,
+            0,
+            255,
+        ).astype("uint8"),
+        cv2.COLOR_RGB2BGR,
+    ),
+)
+
+
+tac = observation.tactiles["left_left_defm"][0, -1, 0].detach().cpu().numpy()
+tac = np.clip(((tac + 1.0) / 2.0) * 255.0, 0, 255).astype("uint8")
+cv2.imwrite("left_left_defm_last.png", cv2.cvtColor(tac, cv2.COLOR_RGB2BGR))
+
+
+
+
+
+
+
+
+python scripts/serve_ftp1_daimon_policy.py   --checkpoint_dir /b3-mix07/sppro/permanent/lingao/checkpoints/ftp/ftp1/daimon_ftp1_lerobot/9000   --host 0.0.0.0   --port 8000   --domain_name daimon   --device cuda:7
+
+
+ python scripts/plot_daimon_raw_client_inference.py   --input_mode lerobot   --data_dir /train21/sppro/permanent/yuanzhang10/sl_tactile_lerobot/grape_0604_filter   --episode episode_000000   --host 127.0.0.1   --port 8000   --output daimon_lerobot_frame_all.png

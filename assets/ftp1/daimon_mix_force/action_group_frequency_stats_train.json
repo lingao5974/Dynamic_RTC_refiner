@@ -1,0 +1,71 @@
+{
+  "split": "train",
+  "sample_ratio": 1.0,
+  "sample_count": 1153762,
+  "counting_method": "single_domain_group_presence",
+  "repo_id": "daimon_mix_force",
+  "dataset_config_path": "",
+  "dataset_config_sha1": "3f2d8bf29a1076daaaf811d772d1023fe63a8be0",
+  "dataset_dirs": ["/train21/sppro/permanent/lingao/sl_tactile_lerobot_force/0624_banana", "/train21/sppro/permanent/lingao/sl_tactile_lerobot_force/0704_banana", "/train21/sppro/permanent/lingao/sl_tactile_lerobot_force/0705_banana", "/train21/sppro/permanent/lingao/sl_tactile_lerobot_force/0706_banana", "/train21/sppro/permanent/lingao/sl_tactile_lerobot_force/0709_banana", "/train21/sppro/permanent/lingao/sl_tactile_lerobot_force/0629_garbage_bag", "/train21/sppro/permanent/lingao/sl_tactile_lerobot_force/0707_garbage_bag", "/train21/sppro/permanent/lingao/sl_tactile_lerobot_force/0708_garbage_bag", "/train21/sppro/permanent/lingao/sl_tactile_lerobot_force/0711_garbage_bag"],
+  "single_arm_action_rep_dim": 48,
+  "arm_joints_dim": 7,
+  "reserved_action_dim": 15,
+  "group_names": ["right-wrist-pos", "right-wrist-rot", "right-arm-joints", "right-hand-joints", "left-wrist-pos", "left-wrist-rot", "left-arm-joints", "left-hand-joints", "head-track-pos", "head-track-rot", "supplementary-joints"],
+  "group_present_count": {
+    "right-wrist-pos": 0,
+    "right-wrist-rot": 0,
+    "right-arm-joints": 0,
+    "right-hand-joints": 0,
+    "left-wrist-pos": 0,
+    "left-wrist-rot": 0,
+    "left-arm-joints": 1153762,
+    "left-hand-joints": 1153762,
+    "head-track-pos": 0,
+    "head-track-rot": 0,
+    "supplementary-joints": 0
+  },
+  "group_frequency": {
+    "right-wrist-pos": 0.0,
+    "right-wrist-rot": 0.0,
+    "right-arm-joints": 0.0,
+    "right-hand-joints": 0.0,
+    "left-wrist-pos": 0.0,
+    "left-wrist-rot": 0.0,
+    "left-arm-joints": 1.0,
+    "left-hand-joints": 1.0,
+    "head-track-pos": 0.0,
+    "head-track-rot": 0.0,
+    "supplementary-joints": 0.0
+  },
+  "domain_statistics": {
+    "daimon": {
+      "sample_count": 1153762,
+      "group_present_count": {
+        "right-wrist-pos": 0,
+        "right-wrist-rot": 0,
+        "right-arm-joints": 0,
+        "right-hand-joints": 0,
+        "left-wrist-pos": 0,
+        "left-wrist-rot": 0,
+        "left-arm-joints": 1153762,
+        "left-hand-joints": 1153762,
+        "head-track-pos": 0,
+        "head-track-rot": 0,
+        "supplementary-joints": 0
+      },
+      "group_frequency": {
+        "right-wrist-pos": 0.0,
+        "right-wrist-rot": 0.0,
+        "right-arm-joints": 0.0,
+        "right-hand-joints": 0.0,
+        "left-wrist-pos": 0.0,
+        "left-wrist-rot": 0.0,
+        "left-arm-joints": 1.0,
+        "left-hand-joints": 1.0,
+        "head-track-pos": 0.0,
+        "head-track-rot": 0.0,
+        "supplementary-joints": 0.0
+      }
+    }
+  }
+}

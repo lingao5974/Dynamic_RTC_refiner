@@ -47,14 +47,14 @@ videos/chunk-000/observation.tactile_videos.sensor_right.defm/episode_000000.mp4
 - `action_joint_rep=relative` 对未来每一步的 joint+gripper 7 维减去当前 7 维 state。
 - FTP1 仍保持 120D。joint/gripper 使用原有左臂/手槽位；全部 force 槽位为 0 且 mask 无效。
 - `gripper_binary`、`gripper_force_norm`、force 和 torque 分量都不进入 `state/action`。
-- 触觉按 90Hz 读取，每个 30Hz 样本取当前帧之前共 9 帧 defm 历史。
+- 触觉视频为 90Hz，但 dataset 只取每个 30Hz 行的 subframe 0；历史由截至当前位置的连续 6 个 30Hz 样本组成。
 - 触觉历史使用 FTP1 tactile tensor 的时间维 `T` 表示，而不是占用多个 `function area` 槽位。
 - daimon 是夹爪触觉，不是严格的人手 function-area 语义。这里的 `function area`
   只作为 FTP1 tactile token 网格里的槽位编号使用。
 - `sensor_left/defm.mp4` 对应 `left_left_defm`，槽位编号为 `0`。
 - `sensor_right/defm.mp4` 对应 `left_right_defm`，槽位编号为 `1`。
 - 当前 FTP1 默认有 48 个全局触觉槽位（代码里来自 `2 * 24`），daimon 只占用其中
-  2 个槽位；每个槽位内部的 9 帧历史由时间维 `T=9` 表示。
+  2 个槽位；每个槽位内部的 6 帧历史由时间维 `T=6` 表示，时序融合后只向 tactile expert 输出当前帧 token。
 
 ## 归一化
 

@@ -100,8 +100,8 @@ INPUT FORMAT SPECIFICATION
    Shape depends on tactile sensor type (defined in tactile_input_config_file.json):
 
    - type="image" (e.g., FreeTacMan, GelSight, ViTaMIn):
-     Shape: (T, num_areas, H, W, 3) where T=1, H=W=224
-     Example: (1, 2, 224, 224, 3) for 2 tactile areas
+     Shape: (T, num_areas, H, W, 3). Indexed Daimon uses T=6, H=W=224.
+     Example: (6, 2, 224, 224, 3) for 2 tactile areas
 
    - type="matrix" (e.g., 3DViTac, pressure arrays):
      Shape: (T, num_areas, rows, cols)
@@ -113,7 +113,7 @@ INPUT FORMAT SPECIFICATION
 
    Example:
        tactiles = {
-           "right_tactile_gripper": np.zeros((1, 2, 224, 224, 3), dtype=np.float32),
+           "right_tactile_gripper": np.zeros((6, 2, 224, 224, 3), dtype=np.float32),
        }
 
 5. tactile_function_areas: dict[str, list[int]] (OPTIONAL, required if tactiles provided)
@@ -163,7 +163,7 @@ OUTPUT FORMAT
 
 action: np.ndarray
    Shape: (action_horizon, action_dim)
-   - action_horizon: Number of future action steps. FTP1 default is 32
+   - action_horizon: Number of future action steps. FTP1 default is 30
      (`FTP1_ACTION_HORIZON`). Use `wrapper.get_action_horizon()` to read it.
    - action_dim: Same as state_dim; use `wrapper.get_action_dim()`.
 
@@ -219,7 +219,7 @@ USAGE EXAMPLE
 
     # With tactile input (optional, only if the checkpoint was trained with tactile)
     tactiles = {
-        "right_tactile_gripper": np.random.randn(1, 2, 224, 224, 3).astype(np.float32),
+        "right_tactile_gripper": np.random.randn(6, 2, 224, 224, 3).astype(np.float32),
     }
     tactile_function_areas = {"right_tactile_gripper": [0, 1]}
     tactile_sensors = {"right_tactile_gripper": "FreeTacMan"}
@@ -234,7 +234,7 @@ USAGE EXAMPLE
         tactile_sensors=tactile_sensors,
     )
 
-    # Shape: (action_horizon, action_dim), e.g., (32, 120) for FTP1 default.
+    # Shape: (action_horizon, action_dim), e.g., (30, 120) for FTP1 default.
     print(f"Action shape: {action.shape}")
     print(f"Action range: [{action.min():.3f}, {action.max():.3f}]")
 
@@ -811,6 +811,7 @@ class FTP1InferenceWrapper:
         tactile_function_areas: dict[str, list[int]] | None = None,
         tactile_sensors: dict[str, str] | None = None,
         action_mask: np.ndarray | None = None,
+        action_index: int = 0,
     ) -> Observation:
         """Build an Observation object for model inference.
 
@@ -823,6 +824,8 @@ class FTP1InferenceWrapper:
             tactile_sensors: Optional dictionary mapping tactile keys to sensor names.
             action_mask: Optional action validity mask with shape ``(B, T, D)``
                 matching ``(batch_size, action_horizon, action_dim)``.
+            action_index: Current position in the fixed action chunk, in
+                ``[0, action_horizon)``. This is a model feature, not a mask.
 
         Returns:
             Observation object ready for model inference.
@@ -934,6 +937,13 @@ class FTP1InferenceWrapper:
                 )
             action_masks_tensor = torch.from_numpy(action_mask_arr).to(dtype=torch.float32, device=self.device)
 
+        if isinstance(action_index, (bool, np.bool_)) or not isinstance(action_index, (int, np.integer)):
+            raise TypeError(f"action_index must be an integer, got {type(action_index).__name__}")
+        action_index = int(action_index)
+        if not 0 <= action_index < self.model.config.action_horizon:
+            raise ValueError(f"action_index must be in [0, {self.model.config.action_horizon}), got {action_index}")
+        action_index_tensor = torch.tensor([action_index], dtype=torch.long, device=self.device)
+
         # Create Observation object
         observation = Observation(
             images=images_batch,
@@ -949,6 +959,7 @@ class FTP1InferenceWrapper:
             image_function_areas=None,
             domain_names=[self.domain_name],
             action_masks=action_masks_tensor,
+            action_index=action_index_tensor,
         )
 
         return observation
@@ -963,7 +974,10 @@ class FTP1InferenceWrapper:
         tactile_function_areas: dict[str, list[int]] | None = None,
         tactile_sensors: dict[str, str] | None = None,
         action_mask: np.ndarray | None = None,
-    ) -> np.ndarray:
+        action_index: int = 0,
+        vlm_cache: Any | None = None,
+        return_vlm_cache: bool = False,
+    ) -> np.ndarray | tuple[np.ndarray, Any]:
         """Run inference and return denormalized actions.
 
         This is the main entry point for inference. It handles:
@@ -1017,11 +1031,22 @@ class FTP1InferenceWrapper:
                 Shape ``(B, T, D) = (1, action_horizon, action_dim)``.
                 Invalid dimensions are held at zero throughout diffusion sampling.
 
+            action_index: int
+                Categorical progress in the fixed 30-frame chunk. It conditions
+                action, state, and tactile features but never truncates output steps.
+
+            vlm_cache: Any | None
+                VLM cache returned by the chunk-start call. Supplying it skips
+                repeated image/language embedding and VLM prefill.
+
+            return_vlm_cache: bool
+                Return ``(actions, cache)`` for a new chunk when true.
+
         Returns:
             np.ndarray: Predicted actions in RAW SCALE (denormalized).
                 - Shape: (action_horizon, action_dim), where ``action_dim`` matches
                   ``config.action_dim`` (for example 120).
-                - action_horizon: ``config.action_horizon`` (FTP1 default 32).
+                - action_horizon: ``config.action_horizon`` (FTP1 default 30).
                 - dtype: float32
 
         Example:
@@ -1035,7 +1060,7 @@ class FTP1InferenceWrapper:
             ...     state=np.zeros((1, state_dim), dtype=np.float32),
             ...     prompt="pick up the object",
             ... )
-            >>> print(action.shape)  # (action_horizon, action_dim), e.g., (32, 120)
+            >>> print(action.shape)  # (action_horizon, action_dim), e.g., (30, 120)
         """
         import time as time_module
         timings = {}
@@ -1050,16 +1075,24 @@ class FTP1InferenceWrapper:
             tactile_function_areas=tactile_function_areas,
             tactile_sensors=tactile_sensors,
             action_mask=action_mask,
+            action_index=action_index,
         )
         timings['build_observation'] = time_module.perf_counter() - t0
 
         # Run model inference
         t0 = time_module.perf_counter()
-        action = self.model.sample_actions(
+        model_output = self.model.sample_actions(
             device=self.device,
             observation=observation,
             num_steps=self.num_inference_steps,
+            vlm_cache=vlm_cache,
+            return_vlm_cache=return_vlm_cache,
         )
+        if return_vlm_cache:
+            action, returned_vlm_cache = model_output
+        else:
+            action = model_output
+            returned_vlm_cache = None
         timings['sample_actions'] = time_module.perf_counter() - t0
 
         # Convert to numpy and remove batch dimension
@@ -1087,6 +1120,8 @@ class FTP1InferenceWrapper:
             flush=True,
         )
 
+        if return_vlm_cache:
+            return action_denorm, returned_vlm_cache
         return action_denorm
 
     def get_action_dim(self) -> int:

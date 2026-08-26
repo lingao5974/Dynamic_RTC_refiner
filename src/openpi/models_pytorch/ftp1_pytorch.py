@@ -1,7 +1,6 @@
+from dataclasses import dataclass
 import logging
 import math
-from typing import TYPE_CHECKING
-
 import torch
 from torch import Tensor
 from torch import nn
@@ -23,8 +22,15 @@ from openpi.models_pytorch.ftp1_blocks import FTP1HptTactileEncoder
 from openpi.models_pytorch.ftp1_gemma_pytorch import FTP1PaliGemmaWithExpertModel
 from openpi.models_pytorch.ftp1_model_config import FTP1ModelConfig
 
-if TYPE_CHECKING:
-    from openpi.models_pytorch.ftp1_realtime_gripper_planner import RealtimePlannerContext
+
+@dataclass(frozen=True)
+class FTP1VLMCache:
+    """Per-plan VLM cache reused by indexed realtime replanning."""
+
+    past_key_values: DynamicCache
+    prefix_pad_masks: Tensor
+    prefix_position_ids: Tensor
+    model_id: int
 
 
 class FTP1Pytorch(nn.Module):
@@ -70,6 +76,9 @@ class FTP1Pytorch(nn.Module):
             use_state_adarms_cond=(config.state_input_mode == "adarms"),
             precision=config.dtype,
         )
+        self.vlm_cache_num_layers = int(
+            self.paligemma_with_expert.paligemma.config.text_config.num_hidden_layers
+        )
 
         self.state_input_mode = config.state_input_mode
         if self.state_input_mode == "none":
@@ -88,6 +97,21 @@ class FTP1Pytorch(nn.Module):
 
         self.time_mlp_in = nn.Linear(action_expert_config.width, action_expert_config.width)
         self.time_mlp_out = nn.Linear(action_expert_config.width, action_expert_config.width)
+        self.use_action_index_condition = bool(config.use_action_index_condition)
+        if self.use_action_index_condition:
+            if self.state_input_mode == "none":
+                raise ValueError("use_action_index_condition requires a state input branch")
+            if tactile_expert_config is None:
+                raise ValueError("use_action_index_condition requires the tactile input branch")
+            state_width = (
+                paligemma_config.width if self.state_input_mode == "vl_expert" else action_expert_config.width
+            )
+            self.action_index_proj = nn.Linear(config.action_horizon, action_expert_config.width)
+            self.state_index_proj = nn.Linear(config.action_horizon, state_width)
+            self.tactile_index_proj = nn.Linear(config.action_horizon, tactile_expert_config.width)
+            for projection in (self.action_index_proj, self.state_index_proj, self.tactile_index_proj):
+                nn.init.zeros_(projection.weight)
+                nn.init.zeros_(projection.bias)
         torch.set_float32_matmul_precision("high")
         # self.sample_actions = torch.compile(self.sample_actions, mode="max-autotune")
 
@@ -274,7 +298,64 @@ class FTP1Pytorch(nn.Module):
             else None,
             action_masks,
             observation.action_loss_weights,
+            observation.action_index,
         )
+
+    def _embed_action_index(self, action_index: Tensor | None, batch_size: int, device: torch.device):
+        if not self.use_action_index_condition:
+            return None, None, None
+        if action_index is None:
+            raise ValueError("action_index is required when use_action_index_condition=True")
+        action_index = torch.as_tensor(action_index, dtype=torch.long, device=device)
+        if action_index.ndim == 2 and action_index.shape[1] == 1:
+            action_index = action_index[:, 0]
+        if action_index.shape != (batch_size,):
+            raise ValueError(f"action_index must have shape ({batch_size},), got {tuple(action_index.shape)}")
+        if torch.any((action_index < 0) | (action_index >= self.config.action_horizon)):
+            raise ValueError(f"action_index must be in [0, {self.config.action_horizon})")
+        one_hot = F.one_hot(action_index, num_classes=self.config.action_horizon)
+        return (
+            self.action_index_proj(one_hot.to(dtype=self.action_index_proj.weight.dtype)),
+            self.state_index_proj(one_hot.to(dtype=self.state_index_proj.weight.dtype)),
+            self.tactile_index_proj(one_hot.to(dtype=self.tactile_index_proj.weight.dtype)),
+        )
+
+    def _validate_vlm_cache(self, cache: FTP1VLMCache, batch_size: int, device: torch.device) -> None:
+        device = torch.device(device)
+        if cache.model_id != id(self):
+            raise ValueError("VLM cache was created by a different model instance")
+        if cache.prefix_pad_masks.ndim != 2 or cache.prefix_position_ids.ndim != 2:
+            raise ValueError("VLM cache prefix mask and position ids must both have shape (B, L)")
+        expected_shape = (batch_size, cache.prefix_pad_masks.shape[1])
+        if cache.prefix_pad_masks.shape != expected_shape or cache.prefix_position_ids.shape != expected_shape:
+            raise ValueError(
+                "VLM cache prefix metadata shape mismatch: "
+                f"mask={tuple(cache.prefix_pad_masks.shape)}, "
+                f"positions={tuple(cache.prefix_position_ids.shape)}, expected={expected_shape}"
+            )
+        if cache.prefix_pad_masks.device != device or cache.prefix_position_ids.device != device:
+            raise ValueError(
+                "VLM cache device mismatch: "
+                f"mask={cache.prefix_pad_masks.device}, positions={cache.prefix_position_ids.device}, request={device}"
+            )
+        if len(cache.past_key_values) != self.vlm_cache_num_layers:
+            raise ValueError(
+                f"VLM cache layer count mismatch: got {len(cache.past_key_values)}, "
+                f"expected {self.vlm_cache_num_layers}"
+            )
+        prefix_length = cache.prefix_pad_masks.shape[1]
+        for layer_index in range(self.vlm_cache_num_layers):
+            key, value = cache.past_key_values[layer_index]
+            if key.ndim < 3 or value.ndim < 3:
+                raise ValueError(f"VLM cache layer {layer_index} K/V tensors have invalid rank")
+            if key.shape != value.shape:
+                raise ValueError(f"VLM cache layer {layer_index} key/value shapes do not match")
+            if key.device != device or value.device != device:
+                raise ValueError(f"VLM cache layer {layer_index} K/V device does not match the request")
+            if key.shape[0] != batch_size:
+                raise ValueError(f"VLM cache layer {layer_index} batch size does not match the request")
+            if key.shape[2] != prefix_length:
+                raise ValueError(f"VLM cache layer {layer_index} length does not match prefix metadata")
 
     def _encode_state_tokens(self, state: Tensor, state_masks: Tensor | None) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         state_embs_raw = self.state_encoder(state)
@@ -366,7 +447,7 @@ class FTP1Pytorch(nn.Module):
 
         return embs, pad_masks, att_masks  # (B, N, D), (B, N), (B, N)
 
-    def embed_suffix(self, noisy_actions, timestep):
+    def embed_suffix(self, noisy_actions, timestep, action_index_emb: Tensor | None = None):
         """Embed state, noisy_actions, timestep to prepare for Expert Gemma processing."""
         embs = []
         pad_masks = []
@@ -384,6 +465,8 @@ class FTP1Pytorch(nn.Module):
             return self.action_in_proj(noisy_actions)  # (B, T, 32) --> (B, T, 1024)
 
         action_emb = self._apply_checkpoint(action_proj_func, noisy_actions)
+        if action_index_emb is not None:
+            action_emb = action_emb + action_index_emb[:, None, :].to(dtype=action_emb.dtype)
 
         # time MLP (for adaRMS)
         def time_mlp_func(time_emb):
@@ -415,7 +498,7 @@ class FTP1Pytorch(nn.Module):
 
         return embs, pad_masks, att_masks, adarms_cond  # (B, N, D), (B, N), (B, N), (B, 1024)
 
-    def embed_tactile(self, tactiles, tactile_function_areas, tactile_sensors):
+    def embed_tactile(self, tactiles, tactile_function_areas, tactile_sensors, index_emb: Tensor | None = None):
         """Embed tactile inputs using FTP1HptTactileEncoder."""
         if (
             not self.config.use_tactile_input
@@ -438,6 +521,11 @@ class FTP1Pytorch(nn.Module):
 
         if tactile_embs is None:
             return None, None
+        if index_emb is not None:
+            tactile_embs = tactile_embs + (
+                index_emb[:, None, :].to(dtype=tactile_embs.dtype)
+                * tactile_pad_masks.unsqueeze(-1).to(dtype=tactile_embs.dtype)
+            )
         return tactile_embs, tactile_pad_masks
 
     def forward(self, observation, actions, noise=None, time=None) -> Tensor:
@@ -456,7 +544,14 @@ class FTP1Pytorch(nn.Module):
             domain_names,
             action_masks,
             action_loss_weights,
+            action_index,
         ) = self._preprocess_observation(observation, train=True)
+
+        action_index_emb, state_index_emb, tactile_index_emb = self._embed_action_index(
+            action_index,
+            actions.shape[0],
+            actions.device,
+        )
 
         if actions.shape[-1] != self.action_dim:
             raise ValueError(
@@ -491,9 +586,11 @@ class FTP1Pytorch(nn.Module):
 
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(
-            x_t, time
+            x_t, time, action_index_emb
         )  # dim=1024 for 300m gemma
-        tactile_embs, tactile_pad_masks = self.embed_tactile(tactiles, tactile_function_areas, tactile_sensors)
+        tactile_embs, tactile_pad_masks = self.embed_tactile(
+            tactiles, tactile_function_areas, tactile_sensors, tactile_index_emb
+        )
         if self.config.use_tactile_input and tactile_embs is None:
             raise ValueError(
                 "self.config.use_tactile_input=True, requires valid tactile inputs, but tactile embeddings are None."
@@ -501,6 +598,9 @@ class FTP1Pytorch(nn.Module):
 
         if self.state_input_mode != "none":
             state_embs_raw, state_embs, state_pad_masks, state_att_masks = self._encode_state_tokens(state, state_masks)
+            if state_index_emb is not None:
+                state_embs_raw = state_embs_raw + state_index_emb[:, None, :].to(dtype=state_embs_raw.dtype)
+                state_embs = state_embs_raw * state_pad_masks.unsqueeze(-1).to(dtype=state_embs_raw.dtype)
         else:
             pass
 
@@ -561,8 +661,9 @@ class FTP1Pytorch(nn.Module):
         noise=None,
         num_steps=10,
         *,
-        return_realtime_context: bool = False,
-    ) -> Tensor | tuple[Tensor, "RealtimePlannerContext"]:
+        vlm_cache: FTP1VLMCache | None = None,
+        return_vlm_cache: bool = False,
+    ) -> Tensor | tuple[Tensor, FTP1VLMCache]:
         """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
 
         bsize = observation.state.shape[0]
@@ -583,12 +684,20 @@ class FTP1Pytorch(nn.Module):
             domain_names,
             action_masks,
             action_loss_weights,
+            action_index,
         ) = self._preprocess_observation(observation, train=False)
         _ = action_loss_weights
+        action_index_emb, state_index_emb, tactile_index_emb = self._embed_action_index(
+            action_index,
+            bsize,
+            device,
+        )
 
         # get tactile embeddings + masks
         if self.config.use_tactile_input:
-            tactile_embs, tactile_pad_masks = self.embed_tactile(tactiles, tactile_function_areas, tactile_sensors)
+            tactile_embs, tactile_pad_masks = self.embed_tactile(
+                tactiles, tactile_function_areas, tactile_sensors, tactile_index_emb
+            )
         else:
             tactile_embs, tactile_pad_masks = None, None
         if self.config.use_tactile_input and tactile_embs is None:
@@ -598,18 +707,30 @@ class FTP1Pytorch(nn.Module):
         tactile_pack = (tactile_embs, tactile_pad_masks) if tactile_pad_masks is not None else None
         cached_static_suffix_pad_masks = None
 
-        # get prefix embs, masks & position ids (vlm branch cache)
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
-
         if self.state_input_mode != "none":
             state_embs_raw, state_embs, state_pad_masks, state_att_masks = self._encode_state_tokens(state, state_masks)
+            if state_index_emb is not None:
+                state_embs_raw = state_embs_raw + state_index_emb[:, None, :].to(dtype=state_embs_raw.dtype)
+                state_embs = state_embs_raw * state_pad_masks.unsqueeze(-1).to(dtype=state_embs_raw.dtype)
             state_embs_pack = (state_embs_raw, state_embs, state_pad_masks, state_att_masks)
         else:
             state_embs_pack = None
-        if self.state_input_mode == "vl_expert":
-            prefix_embs = torch.cat([state_embs, prefix_embs], dim=1)
-            prefix_pad_masks = torch.cat([state_pad_masks, prefix_pad_masks], dim=1)
-            prefix_att_masks = torch.cat([state_att_masks, prefix_att_masks], dim=1)
+        if vlm_cache is not None and self.state_input_mode == "vl_expert":
+            raise ValueError("VLM cache reuse is incompatible with state_input_mode='vl_expert'")
+
+        if vlm_cache is None:
+            prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+                images, img_masks, lang_tokens, lang_masks
+            )
+            if self.state_input_mode == "vl_expert":
+                prefix_embs = torch.cat([state_embs, prefix_embs], dim=1)
+                prefix_pad_masks = torch.cat([state_pad_masks, prefix_pad_masks], dim=1)
+                prefix_att_masks = torch.cat([state_att_masks, prefix_att_masks], dim=1)
+        else:
+            self._validate_vlm_cache(vlm_cache, bsize, device)
+            prefix_embs = None
+            prefix_pad_masks = vlm_cache.prefix_pad_masks
+            prefix_att_masks = None
         past_key_values = None
         attn_impl = self._resolve_attn_implementation(for_inference=True)
         self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = attn_impl  # noqa: SLF001
@@ -618,11 +739,26 @@ class FTP1Pytorch(nn.Module):
             assert self.paligemma_with_expert.gemma_tactile_expert is not None
             self.paligemma_with_expert.gemma_tactile_expert.model.config._attn_implementation = attn_impl  # noqa: SLF001
 
-        prefix_layout = build_prefix_attention_layout(prefix_pad_masks, prefix_att_masks)
-        prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(
-            prefix_layout.att_2d_masks,
-            dtype=self._get_vlm_branch_dtype(),
-        )
+        if vlm_cache is None:
+            prefix_layout = build_prefix_attention_layout(prefix_pad_masks, prefix_att_masks)
+            prefix_att_2d_masks_4d = self._prepare_attention_masks_4d(
+                prefix_layout.att_2d_masks,
+                dtype=self._get_vlm_branch_dtype(),
+            )
+            _, vlm_past_key_values = self.paligemma_with_expert.forward(
+                attention_mask=prefix_att_2d_masks_4d,
+                position_ids=prefix_layout.position_ids,
+                past_key_values=None,
+                inputs_embeds=[prefix_embs, None, None]
+                if self.use_tactile_expert_branch
+                else [prefix_embs, None],
+                use_cache=True,
+            )
+            prefix_position_ids = prefix_layout.position_ids
+        else:
+            vlm_past_key_values = vlm_cache.past_key_values
+            prefix_position_ids = vlm_cache.prefix_position_ids
+
         if self.use_tactile_expert_branch and tactile_embs is not None:
             tactile_branch_dtype = self._get_tactile_branch_dtype()
             if tactile_embs.dtype != tactile_branch_dtype:
@@ -630,16 +766,7 @@ class FTP1Pytorch(nn.Module):
 
             tactile_layout = build_tactile_attention_layout(
                 tactile_pad_masks,
-                position_offset=prefix_layout.position_ids[:, -1:] + 1,
-            )
-
-            # Cache VLM tokens first.
-            _, vlm_past_key_values = self.paligemma_with_expert.forward(
-                attention_mask=prefix_att_2d_masks_4d,
-                position_ids=prefix_layout.position_ids,
-                past_key_values=None,
-                inputs_embeds=[prefix_embs, None, None],
-                use_cache=True,
+                position_offset=prefix_position_ids[:, -1:] + 1,
             )
 
             # Then cache tactile tokens and merge both caches.
@@ -667,13 +794,6 @@ class FTP1Pytorch(nn.Module):
                 )
             past_key_values = combined_past_key_values
         else:
-            _, vlm_past_key_values = self.paligemma_with_expert.forward(
-                attention_mask=prefix_att_2d_masks_4d,
-                position_ids=prefix_layout.position_ids,
-                past_key_values=None,
-                inputs_embeds=[prefix_embs, None],
-                use_cache=True,
-            )
             past_key_values = vlm_past_key_values
 
         dt = -1.0 / num_steps
@@ -694,23 +814,19 @@ class FTP1Pytorch(nn.Module):
                 state_embs_pack=state_embs_pack,
                 cached_static_suffix_pad_masks=cached_static_suffix_pad_masks,
                 attn_implementation=attn_impl,
+                action_index_emb=action_index_emb,
             )
 
             # Euler step - use new tensor assignment instead of in-place operation
             x_t = zero_invalid_action_dims(x_t + dt * v_t, action_masks)
             time += dt
-        if not return_realtime_context:
+        if not return_vlm_cache:
             return x_t
-        # Import only for the opt-in second-stage path. Standard VTLA training
-        # and inference do not load the realtime planner module.
-        from openpi.models_pytorch.ftp1_realtime_gripper_planner import RealtimePlannerContext
-
-        last_key, last_value = vlm_past_key_values[len(vlm_past_key_values) - 1]
-        return x_t, RealtimePlannerContext(
-            nominal_actions=x_t.detach(),
-            vlm_key=last_key.detach(),
-            vlm_value=last_value.detach(),
-            vlm_pad_mask=prefix_pad_masks.detach(),
+        return x_t, FTP1VLMCache(
+            past_key_values=vlm_past_key_values,
+            prefix_pad_masks=prefix_pad_masks.detach(),
+            prefix_position_ids=prefix_position_ids.detach(),
+            model_id=id(self),
         )
 
     def denoise_step(
@@ -724,9 +840,12 @@ class FTP1Pytorch(nn.Module):
         state_embs_pack=None,
         cached_static_suffix_pad_masks=None,
         attn_implementation: str | None = None,
+        action_index_emb: Tensor | None = None,
     ):
         """Apply one denoising step of the noise `x_t` at a given timestep."""
-        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(x_t, timestep)
+        suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(
+            x_t, timestep, action_index_emb
+        )
         use_cached_static_suffix = False
 
         if state_embs_pack is not None:

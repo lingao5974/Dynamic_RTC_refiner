@@ -106,13 +106,11 @@ def main() -> None:
 
     # 采样/模态参数：
     # - 图像、state、action 按 30Hz 对齐；
-    # - 触觉 defm 保持 90Hz，并取当前 30Hz 帧之前/截至当前的 tactile_history_frames 帧历史；
-    # - current_subframe=1 表示每个 30Hz 时间窗里取中间的 90Hz 子帧，即 3*i+1。
+    # - 触觉历史只取连续 30Hz 行的第 0 个子帧，不读取子帧 1/2。
     parser.add_argument("--image_size", type=int, default=224)
-    parser.add_argument("--tactile_history_frames", type=int, default=9)
+    parser.add_argument("--tactile_history_frames", type=int, default=6)
     parser.add_argument("--tactile_modality", default="defm")
     parser.add_argument("--tactile_sensor_name", default="daimon")
-    parser.add_argument("--current_subframe", type=int, default=1)
     parser.add_argument("--daimon_video_backend", choices=["episode_cache", "lerobot"], default="episode_cache")
     parser.add_argument("--lerobot_video_tolerance_s", type=float, default=0.02)
     parser.add_argument("--lerobot_video_backend", default="")
@@ -161,7 +159,6 @@ def main() -> None:
         tactile_history_frames=args.tactile_history_frames,
         tactile_modality=args.tactile_modality,
         tactile_sensor_name=args.tactile_sensor_name,
-        current_subframe=args.current_subframe,
         daimon_video_backend=args.daimon_video_backend,
         lerobot_video_tolerance_s=args.lerobot_video_tolerance_s,
         lerobot_video_backend=args.lerobot_video_backend,
@@ -184,7 +181,7 @@ def main() -> None:
     # 1. 扫描 data_dir 下所有 episode 目录；
     # 2. 从 LeRobot state/action 读取 joint_1..joint_6、gripper；忽略所有力分量；
     # 3. 读取 camera_f.mp4、camera_l.mp4 作为 30Hz 图像；
-    # 4. 读取 sensor_left/right 的 defm.mp4，并为每个 30Hz 样本取 9 帧 90Hz 触觉历史；
+    # 4. 读取 sensor_left/right 的 defm.mp4，并取连续 6 个 30Hz 行的 subframe-0 触觉历史；
     # 5. 按 seed 和 val_ratio 切分 train/val episode。
     train_dataset = DaimonLeRobotDataset(cfg, action_horizon=args.action_horizon, split="train")
     val_dataset = train_dataset.get_val_dataset()
@@ -222,10 +219,10 @@ def main() -> None:
     # 生成 tactile_input_config.json。
     #
     # 这个文件告诉 FTP1 触觉 tokenizer 每个触觉输入分支的形状和 function area：
-    # - left_left_defm  : shape = [9, 1, 224, 224, 3], function_areas = [0]
-    # - left_right_defm : shape = [9, 1, 224, 224, 3], function_areas = [1]
+    # - left_left_defm  : shape = [6, 1, 224, 224, 3], function_areas = [0]
+    # - left_right_defm : shape = [6, 1, 224, 224, 3], function_areas = [1]
     #
-    # 这里的 9 是 90Hz 历史帧时间维 T；1 是每个夹爪侧当前只占用一个触觉槽位 N。
+    # 这里的 6 是连续 30Hz subframe-0 历史时间维 T；1 是每侧当前占用一个触觉槽位 N。
     # function area 在 daimon 里只是 FTP1 触觉 token 的位置编号，不代表严格的人手区域语义。
     train_dataset.generate_tactile_input_config()
 
@@ -256,7 +253,6 @@ def main() -> None:
         "tactile_history_frames": args.tactile_history_frames,
         "tactile_modality": args.tactile_modality,
         "tactile_sensor_name": args.tactile_sensor_name,
-        "current_subframe": args.current_subframe,
         "action_horizon": args.action_horizon,
         "single_arm_action_rep_dim": args.single_arm_action_rep_dim,
         "reserved_action_dim": args.reserved_action_dim,

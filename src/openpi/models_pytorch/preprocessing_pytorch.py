@@ -215,4 +215,5 @@ def preprocess_observation_pytorch(
         domain_names=observation.domain_names,
         action_masks=observation.action_masks,
         action_loss_weights=observation.action_loss_weights,
+        action_index=observation.action_index,
     )

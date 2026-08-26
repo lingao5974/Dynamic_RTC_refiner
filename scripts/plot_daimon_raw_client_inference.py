@@ -136,12 +136,19 @@ def _read_video_frame(path: pathlib.Path, frame_idx: int, image_size: int) -> np
     return cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
 
 
-def _read_video_window(path: pathlib.Path, current_frame_idx: int, history: int, image_size: int) -> np.ndarray:
+def _read_video_window(
+    path: pathlib.Path,
+    current_frame_idx: int,
+    history: int,
+    image_size: int,
+    *,
+    stride: int = 1,
+) -> np.ndarray:
     cap = cv2.VideoCapture(str(path))
     if not cap.isOpened():
         raise FileNotFoundError(f"Could not open video: {path}")
     frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    indices = np.arange(current_frame_idx - history + 1, current_frame_idx + 1, dtype=np.int64)
+    indices = current_frame_idx - np.arange(history - 1, -1, -1, dtype=np.int64) * stride
     indices = np.clip(indices, 0, max(0, frame_count - 1))
     frames = []
     for frame_idx in indices:
@@ -265,7 +272,7 @@ def _resolve_policy_mode(requested_mode: str, server_metadata: dict) -> str:
     """Resolve whether the connected server is standard VTLA or realtime refinement."""
     policy_name = str(server_metadata.get("policy", "")).strip().lower()
     detected_mode = None
-    if policy_name == "ftp1_daimon_realtime_gripper" or server_metadata.get("max_output_steps") is not None:
+    if server_metadata.get("requires_plan_id_for_continuation"):
         detected_mode = "realtime"
     elif policy_name == "ftp1_daimon" or server_metadata.get("action_horizon") is not None:
         detected_mode = "vtla"
@@ -296,34 +303,12 @@ def _resolve_action_horizons(
     if nominal_horizon <= 0:
         raise ValueError(f"Invalid nominal action horizon: {nominal_horizon}")
 
-    if policy_mode == "realtime":
-        output_horizon = int(server_metadata.get("max_output_steps") or nominal_horizon * 3)
-        if output_horizon <= 0 or output_horizon % nominal_horizon != 0:
-            raise ValueError(
-                "Realtime output horizon must be a positive multiple of nominal_action_horizon: "
-                f"output={output_horizon}, nominal={nominal_horizon}"
-            )
-        upsample_factor = output_horizon // nominal_horizon
-    else:
-        output_horizon = nominal_horizon
-        upsample_factor = 1
+    output_horizon = nominal_horizon
+    upsample_factor = 1
     return nominal_horizon, output_horizon, upsample_factor
 
 
-def _extract_realtime_valid_mask(result: dict, *, expected_output_horizon: int) -> np.ndarray:
-    if "valid_mask" not in result:
-        raise KeyError("Realtime server response is missing 'valid_mask'")
-    valid_mask = np.asarray(result["valid_mask"], dtype=np.bool_)
-    if valid_mask.ndim == 2 and valid_mask.shape[0] == 1:
-        valid_mask = valid_mask[0]
-    if valid_mask.shape != (expected_output_horizon,):
-        raise ValueError(
-            f"Realtime valid_mask shape mismatch: got {valid_mask.shape}, expected {(expected_output_horizon,)}"
-        )
-    return valid_mask
-
-
-def _infer_realtime_chunk(
+def _infer_indexed_chunk(
     client,
     *,
     build_observation: Callable[[int], tuple[dict, np.ndarray, np.ndarray]],
@@ -332,15 +317,11 @@ def _infer_realtime_chunk(
     nominal_action_horizon: int,
     output_action_horizon: int,
     action_dim: int,
-    on_inference: Callable[[dict, int, np.ndarray], None] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Replay one cached VTLA plan and stitch each 30 Hz correction into its 90 Hz slice."""
-    if output_action_horizon % nominal_action_horizon != 0:
-        raise ValueError("Realtime output horizon must be divisible by nominal action horizon")
-    upsample_factor = output_action_horizon // nominal_action_horizon
+    """Replay one cached VLM plan and take the current step from each full 30-frame prediction."""
     valid_coarse_steps = min(nominal_action_horizon, num_30hz_frames - frame_index_30hz)
     if valid_coarse_steps <= 0:
-        raise ValueError(f"No realtime action remains at frame30={frame_index_30hz}")
+        raise ValueError(f"No indexed action remains at frame30={frame_index_30hz}")
 
     stitched_actions = np.full((output_action_horizon, action_dim), np.nan, dtype=np.float32)
     plan_id = None
@@ -356,36 +337,27 @@ def _infer_realtime_chunk(
         result = client.infer(request)
         returned_plan_id = result.get("plan_id")
         if not isinstance(returned_plan_id, str) or not returned_plan_id:
-            raise ValueError("Realtime server returned an invalid plan_id")
+            raise ValueError("Indexed server returned an invalid plan_id")
         if plan_id is None:
             plan_id = returned_plan_id
             chunk_start_raw = np.asarray(current_raw, dtype=np.float32)
         elif returned_plan_id != plan_id:
-            raise ValueError("Realtime server changed plan_id within one cached VTLA chunk")
+            raise ValueError("Indexed server changed plan_id within one cached VTLA chunk")
 
         returned_action_index = result.get("action_index")
         if returned_action_index is not None and int(returned_action_index) != action_index:
             raise ValueError(
-                f"Realtime server returned action_index={returned_action_index}, expected {action_index}"
+                f"Indexed server returned action_index={returned_action_index}, expected {action_index}"
             )
         actions = _extract_server_actions(
             result,
             expected_action_horizon=output_action_horizon,
             expected_action_dim=action_dim,
         )
-        valid_mask = _extract_realtime_valid_mask(result, expected_output_horizon=output_action_horizon)
-        start = action_index * upsample_factor
-        stop = start + upsample_factor
-        if not bool(np.all(valid_mask[start:stop])):
-            raise ValueError(
-                f"Realtime server masked the executable slice [{start}:{stop}] at action_index={action_index}"
-            )
-        stitched_actions[start:stop] = actions[start:stop]
-        if on_inference is not None:
-            on_inference(result, action_index, chunk_start_raw)
+        stitched_actions[action_index] = actions[action_index]
 
     if chunk_start_raw is None:
-        raise RuntimeError("Realtime rollout did not produce a chunk-start state")
+        raise RuntimeError("Indexed rollout did not produce a chunk-start state")
     return stitched_actions, chunk_start_raw
 
 
@@ -487,81 +459,20 @@ def _plot(
     plt.close(fig)
 
 
-def _plot_gripper_30hz_90hz(
-    nominal_30hz: np.ndarray,
-    output: pathlib.Path,
-    title: str,
-    *,
-    corrected_90hz: np.ndarray | None = None,
-    ground_truth_90hz: np.ndarray | None = None,
-    nominal_valid_mask: np.ndarray | None = None,
-    corrected_valid_mask: np.ndarray | None = None,
-    action_index: int = 0,
-) -> None:
-    """Save a standalone gripper plot for one policy request."""
-    nominal_30hz = np.asarray(nominal_30hz, dtype=np.float32).reshape(-1)
-    if nominal_valid_mask is None:
-        nominal_valid_mask = np.ones(len(nominal_30hz), dtype=np.bool_)
-    nominal_valid_mask = np.asarray(nominal_valid_mask, dtype=np.bool_).reshape(-1)
-    if nominal_valid_mask.shape != nominal_30hz.shape:
-        raise ValueError(
-            f"nominal gripper valid mask shape mismatch: {nominal_valid_mask.shape} != {nominal_30hz.shape}"
-        )
-
-    nominal_plot = nominal_30hz.copy()
-    nominal_plot[~nominal_valid_mask] = np.nan
+def _plot_gripper_chunk(gripper_30hz: np.ndarray, output: pathlib.Path, title: str) -> None:
+    """Save the 30 Hz gripper trajectory returned for one action chunk."""
+    gripper_30hz = np.asarray(gripper_30hz, dtype=np.float32).reshape(-1)
     fig, ax = plt.subplots(figsize=(11, 4.5))
-    nominal_time = np.arange(len(nominal_plot), dtype=np.float32) / 30.0
+    action_time = np.arange(len(gripper_30hz), dtype=np.float32) / 30.0
     ax.plot(
-        nominal_time,
-        nominal_plot,
+        action_time,
+        gripper_30hz,
         marker="o",
         markevery=1,
         markersize=3.5,
         linewidth=1.4,
-        label="nominal 30 Hz",
+        label="prediction 30 Hz",
     )
-
-    if ground_truth_90hz is not None:
-        ground_truth_90hz = np.asarray(ground_truth_90hz, dtype=np.float32).reshape(-1)
-        if not np.all(np.isfinite(ground_truth_90hz)):
-            raise ValueError("ground-truth gripper data contains NaN/Inf")
-        ground_truth_time = np.arange(len(ground_truth_90hz), dtype=np.float32) / 90.0
-        ax.plot(
-            ground_truth_time,
-            ground_truth_90hz,
-            color="tab:green",
-            marker="o",
-            markevery=1,
-            markersize=2.6,
-            linewidth=1.45,
-            label="ground truth 90 Hz",
-        )
-
-    if corrected_90hz is not None:
-        corrected_90hz = np.asarray(corrected_90hz, dtype=np.float32).reshape(-1)
-        if corrected_valid_mask is None:
-            corrected_valid_mask = np.ones(len(corrected_90hz), dtype=np.bool_)
-        corrected_valid_mask = np.asarray(corrected_valid_mask, dtype=np.bool_).reshape(-1)
-        if corrected_valid_mask.shape != corrected_90hz.shape:
-            raise ValueError(
-                "corrected gripper valid mask shape mismatch: "
-                f"{corrected_valid_mask.shape} != {corrected_90hz.shape}"
-            )
-        corrected_plot = corrected_90hz.copy()
-        corrected_plot[~corrected_valid_mask] = np.nan
-        corrected_time = np.arange(len(corrected_plot), dtype=np.float32) / 90.0
-        ax.plot(
-            corrected_time,
-            corrected_plot,
-            marker="o",
-            markevery=1,
-            markersize=2.6,
-            linewidth=1.35,
-            label="corrected 90 Hz",
-        )
-
-    ax.axvline(action_index / 30.0, color="0.45", linestyle="--", linewidth=0.9, label="action_index")
     ax.set_title(title)
     ax.set_xlabel("time in current chunk (s)")
     ax.set_ylabel("absolute gripper position")
@@ -574,12 +485,10 @@ def _plot_gripper_30hz_90hz(
 
 
 class _GripperPlotWriter:
-    """Write exactly one standalone gripper image for each websocket inference."""
+    """Write standalone plots for complete 30 Hz action chunks."""
 
-    def __init__(self, output_dir: pathlib.Path, *, action_joint_rep: str, upsample_factor: int):
+    def __init__(self, output_dir: pathlib.Path):
         self.output_dir = output_dir
-        self.action_joint_rep = action_joint_rep
-        self.upsample_factor = upsample_factor
         self.counter = 0
         self.saved_count = 0
 
@@ -596,98 +505,13 @@ class _GripperPlotWriter:
 
     def save_vtla(self, pred_abs: np.ndarray, *, frame_index_30hz: int) -> pathlib.Path:
         path = self._next_path(frame_index_30hz=frame_index_30hz, action_index=0, policy_mode="vtla")
-        _plot_gripper_30hz_90hz(
+        _plot_gripper_chunk(
             np.asarray(pred_abs, dtype=np.float32)[:, DAIMON_ARM_JOINT_DIM],
             path,
             f"VTLA gripper frame30={frame_index_30hz}",
         )
         print(f"gripper_plot={path.resolve()}")
         return path
-
-    def save_realtime(
-        self,
-        result: dict,
-        *,
-        frame_index_30hz: int,
-        action_index: int,
-        chunk_start_raw: np.ndarray,
-        ground_truth_actions_90hz: np.ndarray | None = None,
-    ) -> pathlib.Path:
-        required_fields = ("nominal_gripper_positions", "corrected_gripper_positions")
-        missing_fields = [name for name in required_fields if name not in result]
-        if missing_fields:
-            raise KeyError(f"Realtime server response is missing gripper plot fields: {missing_fields}")
-        nominal_90hz = np.asarray(result["nominal_gripper_positions"], dtype=np.float32).reshape(-1)
-        corrected_90hz = np.asarray(result["corrected_gripper_positions"], dtype=np.float32).reshape(-1)
-        valid_mask = _extract_realtime_valid_mask(result, expected_output_horizon=len(corrected_90hz))
-        if nominal_90hz.shape != corrected_90hz.shape or len(nominal_90hz) % self.upsample_factor != 0:
-            raise ValueError(
-                "Realtime gripper metadata shape mismatch: "
-                f"nominal={nominal_90hz.shape}, corrected={corrected_90hz.shape}, "
-                f"upsample_factor={self.upsample_factor}"
-            )
-        if not np.all(np.isfinite(nominal_90hz)) or not np.all(np.isfinite(corrected_90hz)):
-            raise ValueError("Realtime gripper metadata contains NaN/Inf")
-
-        if self.action_joint_rep == "relative":
-            reference = float(np.asarray(chunk_start_raw)[DAIMON_ARM_JOINT_DIM])
-            nominal_90hz = nominal_90hz + reference
-            corrected_90hz = corrected_90hz + reference
-        elif self.action_joint_rep not in {"abs", "mix"}:
-            raise ValueError(f"Unsupported action_joint_rep={self.action_joint_rep!r}")
-
-        ground_truth_gripper_90hz = None
-        if ground_truth_actions_90hz is not None:
-            ground_truth_actions_90hz = np.asarray(ground_truth_actions_90hz, dtype=np.float32)
-            if ground_truth_actions_90hz.ndim != 2 or ground_truth_actions_90hz.shape[1] != DAIMON_ACTION_DIM:
-                raise ValueError(
-                    "ground_truth_actions_90hz must have shape "
-                    f"(steps, {DAIMON_ACTION_DIM}), got {ground_truth_actions_90hz.shape}"
-                )
-            if len(ground_truth_actions_90hz) > len(corrected_90hz):
-                raise ValueError(
-                    "ground-truth horizon exceeds realtime output horizon: "
-                    f"{len(ground_truth_actions_90hz)} > {len(corrected_90hz)}"
-                )
-            ground_truth_gripper_90hz = ground_truth_actions_90hz[:, DAIMON_ARM_JOINT_DIM]
-
-        nominal_30hz = nominal_90hz[:: self.upsample_factor]
-        nominal_valid_mask = valid_mask.reshape(-1, self.upsample_factor).all(axis=1)
-        path = self._next_path(
-            frame_index_30hz=frame_index_30hz,
-            action_index=action_index,
-            policy_mode="realtime",
-        )
-        _plot_gripper_30hz_90hz(
-            nominal_30hz,
-            path,
-            f"Realtime gripper frame30={frame_index_30hz} action_index={action_index}",
-            corrected_90hz=corrected_90hz,
-            ground_truth_90hz=ground_truth_gripper_90hz,
-            nominal_valid_mask=nominal_valid_mask,
-            corrected_valid_mask=valid_mask,
-            action_index=action_index,
-        )
-        print(f"gripper_plot={path.resolve()}")
-        return path
-
-
-def _make_realtime_gripper_plot_callback(
-    writer: _GripperPlotWriter,
-    *,
-    frame_index_30hz: int,
-    ground_truth_actions_90hz: np.ndarray,
-) -> Callable[[dict, int, np.ndarray], None]:
-    def save(result: dict, action_index: int, chunk_start_raw: np.ndarray) -> None:
-        writer.save_realtime(
-            result,
-            frame_index_30hz=frame_index_30hz,
-            action_index=action_index,
-            chunk_start_raw=chunk_start_raw,
-            ground_truth_actions_90hz=ground_truth_actions_90hz,
-        )
-
-    return save
 
 
 def _build_raw_daimon_observation(
@@ -696,7 +520,6 @@ def _build_raw_daimon_observation(
     sync_by_sample: dict[int, dict[str, str]],
     robot_rows: list[dict[str, str]],
     frame_index_30hz: int,
-    current_subframe: int,
     action_horizon: int,
     action_dim: int,
     single_arm_action_rep_dim: int,
@@ -707,7 +530,8 @@ def _build_raw_daimon_observation(
     tactile_sensor_name: str,
     prompt: str,
 ) -> tuple[dict, np.ndarray, np.ndarray]:
-    index_90hz = frame_index_30hz * 3 + current_subframe
+    # The indexed Daimon contract uses only subframe 0 from each 30 Hz row.
+    index_90hz = frame_index_30hz * 3
     index_90hz = min(index_90hz, len(robot_rows) - 1)
     sync_row = (
         _sync_row_for_90hz_index(sync_by_sample, index_90hz)
@@ -718,7 +542,7 @@ def _build_raw_daimon_observation(
     raw_future = np.stack(
         [
             _robot_values(
-                robot_rows[min((frame_index_30hz + i) * 3 + current_subframe, len(robot_rows) - 1)],
+                robot_rows[min((frame_index_30hz + i) * 3, len(robot_rows) - 1)],
                 DAIMON_ACTION_COLUMNS,
             )
             for i in range(action_horizon)
@@ -761,12 +585,14 @@ def _build_raw_daimon_observation(
             left_fid,
             tactile_history_frames,
             image_size,
+            stride=3,
         )[:, None, ...],
         "left_right_defm": _read_video_window(
             episode_dir / "tactile_videos" / "sensor_right" / "defm.mp4",
             right_fid,
             tactile_history_frames,
             image_size,
+            stride=3,
         )[:, None, ...],
     }
     obs = {
@@ -787,14 +613,13 @@ def _build_raw_daimon_observation(
     return obs, current_raw, raw_future
 
 
-def _build_raw_realtime_observation(
+def _build_raw_indexed_observation(
     *,
     episode_dir: pathlib.Path,
     sync_by_sample: dict[int, dict[str, str]],
     robot_rows: list[dict[str, str]],
     chunk_start_frame_30hz: int,
     action_index: int,
-    current_subframe: int,
     action_horizon: int,
     action_dim: int,
     single_arm_action_rep_dim: int,
@@ -805,14 +630,13 @@ def _build_raw_realtime_observation(
     tactile_sensor_name: str,
     prompt: str,
 ) -> tuple[dict, np.ndarray, np.ndarray]:
-    """Build the raw-data restart observation used by realtime training."""
+    """Build an indexed observation with chunk-start RGB and current state/tactile."""
     current_frame_30hz = chunk_start_frame_30hz + action_index
     obs, current_raw, raw_future = _build_raw_daimon_observation(
         episode_dir=episode_dir,
         sync_by_sample=sync_by_sample,
         robot_rows=robot_rows,
         frame_index_30hz=current_frame_30hz,
-        current_subframe=current_subframe,
         action_horizon=action_horizon,
         action_dim=action_dim,
         single_arm_action_rep_dim=single_arm_action_rep_dim,
@@ -823,54 +647,40 @@ def _build_raw_realtime_observation(
         tactile_sensor_name=tactile_sensor_name,
         prompt=prompt,
     )
-    if action_index == 0:
-        return obs, current_raw, raw_future
-
-    completed_index_90hz = min(
-        (chunk_start_frame_30hz + action_index - 1) * 3 + 2,
-        len(robot_rows) - 1,
-    )
-    current_raw = _robot_values(robot_rows[completed_index_90hz], DAIMON_STATE_COLUMNS)
-    obs["state"] = _map_raw_state(current_raw, action_dim, single_arm_action_rep_dim, arm_side)
-    if tactile_index_mode == "direct":
-        left_fid = completed_index_90hz
-        right_fid = completed_index_90hz
-    elif tactile_index_mode == "sync":
-        sync_row = _sync_row_for_90hz_index(sync_by_sample, completed_index_90hz)
-        left_fid = max(0, _to_int(sync_row, "sensor_left_fid") - 1)
-        right_fid = max(0, _to_int(sync_row, "sensor_right_fid") - 1)
-    else:
-        raise ValueError(f"Unsupported tactile_index_mode={tactile_index_mode!r}")
-    obs["tactiles"] = {
-        "left_left_defm": _read_video_window(
-            episode_dir / "tactile_videos" / "sensor_left" / "defm.mp4",
-            left_fid,
-            tactile_history_frames,
-            image_size,
-        )[:, None, ...],
-        "left_right_defm": _read_video_window(
-            episode_dir / "tactile_videos" / "sensor_right" / "defm.mp4",
-            right_fid,
-            tactile_history_frames,
-            image_size,
-        )[:, None, ...],
-    }
+    if current_frame_30hz != chunk_start_frame_30hz:
+        start_obs, _, _ = _build_raw_daimon_observation(
+            episode_dir=episode_dir,
+            sync_by_sample=sync_by_sample,
+            robot_rows=robot_rows,
+            frame_index_30hz=chunk_start_frame_30hz,
+            action_horizon=action_horizon,
+            action_dim=action_dim,
+            single_arm_action_rep_dim=single_arm_action_rep_dim,
+            arm_side=arm_side,
+            image_size=image_size,
+            tactile_history_frames=tactile_history_frames,
+            tactile_index_mode=tactile_index_mode,
+            tactile_sensor_name=tactile_sensor_name,
+            prompt=prompt,
+        )
+        obs["images"] = start_obs["images"]
     return obs, current_raw, raw_future
 
 
-def _raw_realtime_future_from_rows(
+def _raw_indexed_future_from_rows(
     robot_rows: list[dict[str, str]],
     *,
     frame_index_30hz: int,
-    output_action_horizon: int,
-    upsample_factor: int,
+    action_horizon: int,
 ) -> np.ndarray:
-    start_90hz = frame_index_30hz * upsample_factor
-    stop_90hz = min(start_90hz + output_action_horizon, len(robot_rows))
-    if stop_90hz <= start_90hz:
-        raise ValueError(f"No raw 90Hz target remains at frame30={frame_index_30hz}")
+    valid_steps = min(action_horizon, (len(robot_rows) + 2) // 3 - frame_index_30hz)
+    if valid_steps <= 0:
+        raise ValueError(f"No raw 30Hz target remains at frame30={frame_index_30hz}")
     return np.stack(
-        [_robot_values(robot_rows[index_90hz], DAIMON_ACTION_COLUMNS) for index_90hz in range(start_90hz, stop_90hz)],
+        [
+            _robot_values(robot_rows[(frame_index_30hz + step) * 3], DAIMON_ACTION_COLUMNS)
+            for step in range(valid_steps)
+        ],
         axis=0,
     )
 
@@ -886,7 +696,6 @@ def _make_lerobot_dataset_config(
     tactile_modality: str,
     tactile_sensor_name: str,
     prompt: str | None,
-    current_subframe: int,
     single_arm_action_rep_dim: int,
     reserved_action_dim: int,
     action_joint_rep: str,
@@ -907,7 +716,6 @@ def _make_lerobot_dataset_config(
         tactile_history_frames=tactile_history_frames,
         tactile_modality=tactile_modality,
         tactile_sensor_name=tactile_sensor_name,
-        current_subframe=current_subframe,
         prompt=prompt or "",
         single_arm_action_rep_dim=single_arm_action_rep_dim,
         reserved_action_dim=reserved_action_dim,
@@ -968,7 +776,7 @@ def _build_lerobot_daimon_observation(
             f"frame/sample index out of range: {frame_index_30hz}, episode_len={info.length_30hz}, episode={info.path}"
         )
     global_idx = int(dataset.episode_starts[episode_idx] + frame_index_30hz)
-    sample = dataset[global_idx]
+    sample = dataset.get_indexed_sample(global_idx, 0)
     episode = dataset._load_episode(episode_idx)  # noqa: SLF001
 
     action_indices = np.arange(frame_index_30hz, frame_index_30hz + action_horizon, dtype=np.int64)
@@ -990,7 +798,7 @@ def _build_lerobot_daimon_observation(
     return obs, current_raw, raw_future
 
 
-def _build_lerobot_realtime_observation(
+def _build_lerobot_indexed_observation(
     *,
     dataset: DaimonLeRobotDataset,
     episode_idx: int,
@@ -998,58 +806,31 @@ def _build_lerobot_realtime_observation(
     action_index: int,
     action_horizon: int,
 ) -> tuple[dict, np.ndarray, np.ndarray]:
-    """Build the deterministic restart input used by realtime-gripper training."""
-    frame_index_30hz = chunk_start_frame_30hz + action_index
-    obs, current_raw, raw_future = _build_lerobot_daimon_observation(
-        dataset=dataset,
-        episode_idx=episode_idx,
-        frame_index_30hz=frame_index_30hz,
-        action_horizon=action_horizon,
-    )
-    if action_index == 0:
-        return obs, current_raw, raw_future
-
+    global_idx = int(dataset.episode_starts[episode_idx] + chunk_start_frame_30hz)
+    sample = dataset.get_indexed_sample(global_idx, action_index)
     episode = dataset._load_episode(episode_idx)  # noqa: SLF001
-    completed_frame = chunk_start_frame_30hz + action_index - 1
-    completed_state = np.asarray(episode["robot_joint_windows"][completed_frame, -1], dtype=np.float32)
-    planner_state, _ = dataset._map_state_to_ftp1_layout(completed_state)  # noqa: SLF001
-    left_index = dataset._realtime_tactile_index(  # noqa: SLF001
-        episode,
-        chunk_start_frame_30hz,
-        action_index,
-        "left",
-    )
-    right_index = dataset._realtime_tactile_index(  # noqa: SLF001
-        episode,
-        chunk_start_frame_30hz,
-        action_index,
-        "right",
-    )
     info = dataset.episode_infos[episode_idx]
-    if left_index >= info.left_tactile_len or right_index >= info.right_tactile_len:
-        raise ValueError(
-            "Realtime tactile restart exceeds the available video: "
-            f"left={left_index}/{info.left_tactile_len}, right={right_index}/{info.right_tactile_len}"
-        )
-    obs["state"] = _ensure_state_time_dim(planner_state)
-    obs["tactiles"] = {
-        "left_left_defm": dataset._read_tactile_window(  # noqa: SLF001
-            episode,
-            "left_defm",
-            left_index,
-            info.left_tactile_len,
-        )[:, None, ...],
-        "left_right_defm": dataset._read_tactile_window(  # noqa: SLF001
-            episode,
-            "right_defm",
-            right_index,
-            info.right_tactile_len,
-        )[:, None, ...],
+    indexed_frame = min(chunk_start_frame_30hz + action_index, info.length_30hz - 1)
+    current_raw = dataset._raw_state_at(episode, indexed_frame)  # noqa: SLF001
+    action_indices = np.arange(chunk_start_frame_30hz, chunk_start_frame_30hz + action_horizon)
+    action_indices = np.clip(action_indices, 0, info.length_30hz - 1)
+    raw_future = np.stack([dataset._raw_action_at(episode, int(i)) for i in action_indices])  # noqa: SLF001
+    obs = {
+        "images": sample["image"],
+        "state": _ensure_state_time_dim(sample["state"]),
+        "prompt": sample["prompt"],
+        "tactiles": sample["tactile"],
+        "tactile_function_areas": {
+            key: np.asarray(value, dtype=np.int64).tolist()
+            for key, value in sample["tactile_function_area"].items()
+        },
+        "tactile_sensors": dict(sample["tactile_sensor"]),
+        "action_mask": _ensure_action_mask_batch_dim(sample["action_mask"]),
     }
-    return obs, completed_state, raw_future
+    return obs, current_raw, raw_future
 
 
-def _lerobot_realtime_raw_future(
+def _lerobot_indexed_raw_future(
     dataset: DaimonLeRobotDataset,
     *,
     episode_idx: int,
@@ -1058,18 +839,14 @@ def _lerobot_realtime_raw_future(
     upsample_factor: int,
 ) -> np.ndarray:
     episode = dataset._load_episode(episode_idx)  # noqa: SLF001
-    if "robot_action_windows" not in episode:
-        raise RuntimeError("LeRobot dataset was not opened with realtime_gripper_enabled=True")
+    if upsample_factor != 1:
+        raise ValueError(f"Indexed VTLA output is 30Hz and requires upsample_factor=1, got {upsample_factor}")
     info = dataset.episode_infos[episode_idx]
     valid_coarse_steps = min(nominal_action_horizon, info.length_30hz - frame_index_30hz)
     if valid_coarse_steps <= 0:
-        raise ValueError(f"No LeRobot 90Hz target remains at frame30={frame_index_30hz}")
+        raise ValueError(f"No LeRobot target remains at frame30={frame_index_30hz}")
     coarse_indices = np.arange(frame_index_30hz, frame_index_30hz + valid_coarse_steps, dtype=np.int64)
-    windows = np.asarray(episode["robot_action_windows"][coarse_indices], dtype=np.float32)
-    expected_window_shape = (valid_coarse_steps, upsample_factor, DAIMON_ACTION_DIM)
-    if windows.shape != expected_window_shape:
-        raise ValueError(f"Realtime LeRobot target shape mismatch: got {windows.shape}, expected {expected_window_shape}")
-    return windows.reshape(valid_coarse_steps * upsample_factor, DAIMON_ACTION_DIM)
+    return np.asarray(episode["robot_actions"][coarse_indices], dtype=np.float32)
 
 
 def _print_prompt_debug(obs: dict, *, source: str, frame_index_30hz: int) -> None:
@@ -1147,7 +924,7 @@ def main() -> None:
         "--policy_mode",
         choices=["auto", "vtla", "realtime"],
         default="auto",
-        help="auto reads server metadata; vtla plots 30Hz plans; realtime replays cached plans and plots stitched 90Hz output.",
+        help="auto reads server metadata; realtime reuses the cached VLM while refreshing state and tactile at 30Hz.",
     )
     parser.add_argument("--data_dir", default="/home/iflytek/work/tactile_lerobot/lerobot_dataset")
     parser.add_argument("--data_dirs", nargs="*", default=None, help="Optional multiple LeRobot dataset roots.")
@@ -1180,14 +957,8 @@ def main() -> None:
         help="Print RMSE/MAE grouped by relative action-horizon step.",
     )
     parser.add_argument("--image_size", type=int, default=224)
-    parser.add_argument("--tactile_history_frames", type=int, default=9)
+    parser.add_argument("--tactile_history_frames", type=int, default=6)
     parser.add_argument("--tactile_modality", default="defm")
-    parser.add_argument(
-        "--current_subframe",
-        type=int,
-        default=None,
-        help="Which 90Hz subframe to use. Default: server metadata, then 0 for older servers.",
-    )
     parser.add_argument(
         "--tactile_index_mode",
         choices=["direct", "sync"],
@@ -1263,13 +1034,6 @@ def main() -> None:
         fallback="relative",
         cast=str,
     )
-    args.current_subframe = _resolve_server_contract_value(
-        "current_subframe",
-        args.current_subframe,
-        server_metadata,
-        fallback=0,
-        cast=int,
-    )
 
     action_horizon, output_action_horizon, realtime_upsample_factor = _resolve_action_horizons(
         policy_mode,
@@ -1315,11 +1079,7 @@ def main() -> None:
         if args.gripper_output_dir
         else output.parent / f"{output.stem}_gripper"
     )
-    gripper_plot_writer = _GripperPlotWriter(
-        gripper_output_dir,
-        action_joint_rep=args.action_joint_rep,
-        upsample_factor=realtime_upsample_factor,
-    )
+    gripper_plot_writer = _GripperPlotWriter(gripper_output_dir)
 
     if args.input_mode == "lerobot":
         data_dirs = [str(pathlib.Path(path).expanduser()) for path in (args.data_dirs or [])]
@@ -1333,7 +1093,6 @@ def main() -> None:
             tactile_modality=args.tactile_modality,
             tactile_sensor_name=args.tactile_sensor_name,
             prompt=args.prompt,
-            current_subframe=args.current_subframe,
             single_arm_action_rep_dim=single_arm_action_rep_dim,
             reserved_action_dim=reserved_action_dim,
             action_joint_rep=args.action_joint_rep,
@@ -1347,8 +1106,6 @@ def main() -> None:
             dataset_cfg,
             action_horizon=action_horizon,
             split="train",
-            realtime_gripper_enabled=policy_mode == "realtime",
-            realtime_upsample_factor=realtime_upsample_factor,
         )
         dataset.set_skip_normalization(True)
         episode_idx = _find_lerobot_episode_index(dataset, args.episode)
@@ -1358,14 +1115,14 @@ def main() -> None:
         if args.sample_index is not None:
             frame_index = _find_frame_index(num_30hz_frames, action_horizon, args.sample_index)
             if policy_mode == "realtime":
-                raw_future = _lerobot_realtime_raw_future(
+                raw_future = _lerobot_indexed_raw_future(
                     dataset,
                     episode_idx=episode_idx,
                     frame_index_30hz=frame_index,
                     nominal_action_horizon=action_horizon,
                     upsample_factor=realtime_upsample_factor,
                 )
-                build_observation = lambda current_frame: _build_lerobot_realtime_observation(
+                build_observation = lambda current_frame: _build_lerobot_indexed_observation(
                     dataset=dataset,
                     episode_idx=episode_idx,
                     chunk_start_frame_30hz=frame_index,
@@ -1375,7 +1132,7 @@ def main() -> None:
                 if args.print_prompt:
                     prompt_obs, _, _ = build_observation(frame_index)
                     _print_prompt_debug(prompt_obs, source="lerobot", frame_index_30hz=frame_index)
-                pred_actions, current_raw = _infer_realtime_chunk(
+                pred_actions, current_raw = _infer_indexed_chunk(
                     client,
                     build_observation=build_observation,
                     frame_index_30hz=frame_index,
@@ -1383,11 +1140,6 @@ def main() -> None:
                     nominal_action_horizon=action_horizon,
                     output_action_horizon=output_action_horizon,
                     action_dim=action_dim,
-                    on_inference=_make_realtime_gripper_plot_callback(
-                        gripper_plot_writer,
-                        frame_index_30hz=frame_index,
-                        ground_truth_actions_90hz=raw_future,
-                    ),
                 )
             else:
                 obs, current_raw, raw_future = _build_lerobot_daimon_observation(
@@ -1431,28 +1183,15 @@ def main() -> None:
                 chunk_starts = chunk_starts[: args.max_chunks]
 
             episode = dataset._load_episode(episode_idx)  # noqa: SLF001
-            if policy_mode == "realtime":
-                raw_full = np.asarray(episode["robot_action_windows"][:num_30hz_frames], dtype=np.float32).reshape(
-                    num_30hz_frames * realtime_upsample_factor,
-                    DAIMON_ACTION_DIM,
-                )
-            else:
-                raw_full = episode["robot_actions"][:num_30hz_frames].astype(np.float32)
+            raw_full = episode["robot_actions"][:num_30hz_frames].astype(np.float32)
             pred_full = np.full_like(raw_full, np.nan, dtype=np.float32)
             used_chunk_starts = []
             horizon_metric_chunks = []
             for chunk_i, frame_index in enumerate(chunk_starts):
                 print(f"infer chunk {chunk_i + 1}/{len(chunk_starts)} frame30={frame_index}", flush=True)
                 if policy_mode == "realtime":
-                    chunk_ground_truth = _lerobot_realtime_raw_future(
-                        dataset,
-                        episode_idx=episode_idx,
-                        frame_index_30hz=frame_index,
-                        nominal_action_horizon=action_horizon,
-                        upsample_factor=realtime_upsample_factor,
-                    )
                     build_observation = lambda current_frame, chunk_start=frame_index: (
-                        _build_lerobot_realtime_observation(
+                        _build_lerobot_indexed_observation(
                             dataset=dataset,
                             episode_idx=episode_idx,
                             chunk_start_frame_30hz=chunk_start,
@@ -1463,7 +1202,7 @@ def main() -> None:
                     if args.print_prompt and chunk_i == 0:
                         prompt_obs, _, _ = build_observation(frame_index)
                         _print_prompt_debug(prompt_obs, source="lerobot", frame_index_30hz=frame_index)
-                    pred_actions, current_raw = _infer_realtime_chunk(
+                    pred_actions, current_raw = _infer_indexed_chunk(
                         client,
                         build_observation=build_observation,
                         frame_index_30hz=frame_index,
@@ -1471,11 +1210,6 @@ def main() -> None:
                         nominal_action_horizon=action_horizon,
                         output_action_horizon=output_action_horizon,
                         action_dim=action_dim,
-                        on_inference=_make_realtime_gripper_plot_callback(
-                            gripper_plot_writer,
-                            frame_index_30hz=frame_index,
-                            ground_truth_actions_90hz=chunk_ground_truth,
-                        ),
                     )
                 else:
                     obs, current_raw, _ = _build_lerobot_daimon_observation(
@@ -1530,25 +1264,23 @@ def main() -> None:
         )
         camera_f_len = _video_frame_count(episode_dir / "videos" / "camera_f.mp4")
         camera_l_len = _video_frame_count(episode_dir / "videos" / "camera_l.mp4")
-        num_30hz_frames = min(camera_f_len, camera_l_len, max(0, (len(robot_rows) - args.current_subframe + 2) // 3))
+        num_30hz_frames = min(camera_f_len, camera_l_len, max(0, (len(robot_rows) + 2) // 3))
         sync_by_sample = {_to_int(row, "sample_index"): row for row in sync_rows}
 
         if args.sample_index is not None:
             frame_index = _find_frame_index(num_30hz_frames, action_horizon, args.sample_index)
             if policy_mode == "realtime":
-                raw_future = _raw_realtime_future_from_rows(
+                raw_future = _raw_indexed_future_from_rows(
                     robot_rows,
                     frame_index_30hz=frame_index,
-                    output_action_horizon=output_action_horizon,
-                    upsample_factor=realtime_upsample_factor,
+                    action_horizon=output_action_horizon,
                 )
-                build_observation = lambda current_frame: _build_raw_realtime_observation(
+                build_observation = lambda current_frame: _build_raw_indexed_observation(
                     episode_dir=episode_dir,
                     sync_by_sample=sync_by_sample,
                     robot_rows=robot_rows,
                     chunk_start_frame_30hz=frame_index,
                     action_index=current_frame - frame_index,
-                    current_subframe=args.current_subframe,
                     action_horizon=action_horizon,
                     action_dim=action_dim,
                     single_arm_action_rep_dim=single_arm_action_rep_dim,
@@ -1562,7 +1294,7 @@ def main() -> None:
                 if args.print_prompt:
                     prompt_obs, _, _ = build_observation(frame_index)
                     _print_prompt_debug(prompt_obs, source="raw", frame_index_30hz=frame_index)
-                pred_actions, current_raw = _infer_realtime_chunk(
+                pred_actions, current_raw = _infer_indexed_chunk(
                     client,
                     build_observation=build_observation,
                     frame_index_30hz=frame_index,
@@ -1570,11 +1302,6 @@ def main() -> None:
                     nominal_action_horizon=action_horizon,
                     output_action_horizon=output_action_horizon,
                     action_dim=action_dim,
-                    on_inference=_make_realtime_gripper_plot_callback(
-                        gripper_plot_writer,
-                        frame_index_30hz=frame_index,
-                        ground_truth_actions_90hz=raw_future,
-                    ),
                 )
             else:
                 obs, current_raw, raw_future = _build_raw_daimon_observation(
@@ -1582,7 +1309,6 @@ def main() -> None:
                     sync_by_sample=sync_by_sample,
                     robot_rows=robot_rows,
                     frame_index_30hz=frame_index,
-                    current_subframe=args.current_subframe,
                     action_horizon=action_horizon,
                     action_dim=action_dim,
                     single_arm_action_rep_dim=single_arm_action_rep_dim,
@@ -1627,42 +1353,29 @@ def main() -> None:
             if args.max_chunks > 0:
                 chunk_starts = chunk_starts[: args.max_chunks]
 
-            if policy_mode == "realtime":
-                raw_full = np.stack(
-                    [_robot_values(row, DAIMON_ACTION_COLUMNS) for row in robot_rows],
-                    axis=0,
-                )[: num_30hz_frames * realtime_upsample_factor]
-            else:
-                raw_full = np.stack(
-                    [
-                        _robot_values(
-                            robot_rows[min(frame_index * 3 + args.current_subframe, len(robot_rows) - 1)],
-                            DAIMON_ACTION_COLUMNS,
-                        )
-                        for frame_index in range(num_30hz_frames)
-                    ],
-                    axis=0,
-                )
+            raw_full = np.stack(
+                [
+                    _robot_values(
+                        robot_rows[min(frame_index * 3, len(robot_rows) - 1)],
+                        DAIMON_ACTION_COLUMNS,
+                    )
+                    for frame_index in range(num_30hz_frames)
+                ],
+                axis=0,
+            )
             pred_full = np.full_like(raw_full, np.nan, dtype=np.float32)
             used_chunk_starts = []
             horizon_metric_chunks = []
             for chunk_i, frame_index in enumerate(chunk_starts):
                 print(f"infer chunk {chunk_i + 1}/{len(chunk_starts)} frame30={frame_index}", flush=True)
                 if policy_mode == "realtime":
-                    chunk_ground_truth = _raw_realtime_future_from_rows(
-                        robot_rows,
-                        frame_index_30hz=frame_index,
-                        output_action_horizon=output_action_horizon,
-                        upsample_factor=realtime_upsample_factor,
-                    )
                     build_observation = lambda current_frame, chunk_start=frame_index: (
-                        _build_raw_realtime_observation(
+                        _build_raw_indexed_observation(
                             episode_dir=episode_dir,
                             sync_by_sample=sync_by_sample,
                             robot_rows=robot_rows,
                             chunk_start_frame_30hz=chunk_start,
                             action_index=current_frame - chunk_start,
-                            current_subframe=args.current_subframe,
                             action_horizon=action_horizon,
                             action_dim=action_dim,
                             single_arm_action_rep_dim=single_arm_action_rep_dim,
@@ -1677,7 +1390,7 @@ def main() -> None:
                     if args.print_prompt and chunk_i == 0:
                         prompt_obs, _, _ = build_observation(frame_index)
                         _print_prompt_debug(prompt_obs, source="raw", frame_index_30hz=frame_index)
-                    pred_actions, current_raw = _infer_realtime_chunk(
+                    pred_actions, current_raw = _infer_indexed_chunk(
                         client,
                         build_observation=build_observation,
                         frame_index_30hz=frame_index,
@@ -1685,11 +1398,6 @@ def main() -> None:
                         nominal_action_horizon=action_horizon,
                         output_action_horizon=output_action_horizon,
                         action_dim=action_dim,
-                        on_inference=_make_realtime_gripper_plot_callback(
-                            gripper_plot_writer,
-                            frame_index_30hz=frame_index,
-                            ground_truth_actions_90hz=chunk_ground_truth,
-                        ),
                     )
                 else:
                     obs, current_raw, _ = _build_raw_daimon_observation(
@@ -1697,7 +1405,6 @@ def main() -> None:
                         sync_by_sample=sync_by_sample,
                         robot_rows=robot_rows,
                         frame_index_30hz=frame_index,
-                        current_subframe=args.current_subframe,
                         action_horizon=action_horizon,
                         action_dim=action_dim,
                         single_arm_action_rep_dim=single_arm_action_rep_dim,
@@ -1747,7 +1454,7 @@ def main() -> None:
 
     print(f"episode={episode_label}")
     print(f"chunk_starts={chunk_starts}")
-    print(f"num_30hz_frames={num_30hz_frames}, current_subframe={args.current_subframe}")
+    print(f"num_30hz_frames={num_30hz_frames}, subframe_policy=subframe0_only")
     print(
         "layout="
         f"action_dim={action_dim}, action_horizon={action_horizon}, "

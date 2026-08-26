@@ -28,7 +28,6 @@ def main() -> None:
     parser.add_argument("--action_horizon", type=int, default=30)
     parser.add_argument("--single_arm_action_rep_dim", type=int, default=48)
     parser.add_argument("--reserved_action_dim", type=int, default=15)
-    parser.add_argument("--current_subframe", type=int, default=0)
     parser.add_argument("--action_joint_rep", choices=["abs", "relative", "mix"], default="relative")
     parser.add_argument("--norm_type", choices=["zscore", "quantile"], default="zscore")
     parser.add_argument("--norm_time_dim", action="store_true")
@@ -43,10 +42,9 @@ def main() -> None:
         lerobot_data_dir=args.data_dir,
         data_dirs=[],
         image_size=224,
-        tactile_history_frames=9,
+        tactile_history_frames=6,
         tactile_modality="defm",
         tactile_sensor_name="daimon",
-        current_subframe=args.current_subframe,
         daimon_video_backend="episode_cache",
         lerobot_video_tolerance_s=0.02,
         lerobot_video_backend="",

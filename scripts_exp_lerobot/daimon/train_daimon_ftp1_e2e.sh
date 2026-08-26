@@ -205,10 +205,9 @@ TRAIN_ARGS=(
   --assets_base_dir=${assets_base_dir}
   "${DATA_ARGS[@]}"
   --image_size=224
-  --tactile_history_frames=9
+  --tactile_history_frames=6
   --tactile_modality=defm
   --tactile_sensor_name=daimon
-  --current_subframe=0
   --max-episode-cache-size=${max_episode_cache_size}
   --daimon-video-backend=${daimon_video_backend}
   --lerobot-video-tolerance-s=${lerobot_video_tolerance_s}
@@ -233,6 +232,9 @@ TRAIN_ARGS=(
   --model.state_input_mode=adarms
   --model.tactile_expert_variant=gemma_small
   --model.use_tactile_input
+  --model.tactile_temporal_fusion
+  --model.tactile_history_frames=6
+  --model.use_action_index_condition
   --model.tactile_tokenizer_config.no_load_t3_pretrained_checkpoint
   --model.tactile_tokenizer_config.no_frozen_shared_chunk
   --proprioception_pose_rep=relative

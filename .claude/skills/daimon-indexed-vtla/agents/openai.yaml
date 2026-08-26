@@ -1,0 +1,3 @@
+interface:
+  display_name: "Daimon Indexed Vtla"
+  short_description: "Maintain indexed Daimon VTLA training and inference"

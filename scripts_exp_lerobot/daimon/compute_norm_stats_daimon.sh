@@ -94,10 +94,9 @@ COMPUTE_ARGS=(
   --assets_base_dir=${assets_base_dir}
   "${DATA_ARGS[@]}"
   --image_size=224
-  --tactile_history_frames=9
+  --tactile_history_frames=6
   --tactile_modality=defm
   --tactile_sensor_name=daimon
-  --current_subframe=0
   --daimon_video_backend=${daimon_video_backend}
   --lerobot_video_tolerance_s=${lerobot_video_tolerance_s}
   --action_horizon=30

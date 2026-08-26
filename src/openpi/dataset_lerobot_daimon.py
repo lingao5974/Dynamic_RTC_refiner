@@ -108,7 +108,6 @@ class _EpisodeInfo:
     dataset_dir: Path
     prompt: str
     length_30hz: int
-    state_90hz_len: int
     right_tactile_len: int
     left_tactile_len: int
 
@@ -240,24 +239,33 @@ def _read_parquet_rows(parquet_path: Path, dataset_dir: Path, prompt: str) -> li
                 f"Expected parquet state/action as (subframes, dims), got "
                 f"state={state_values.shape}, action={action_values.shape} in {parquet_path}"
             )
-        tactile_indices = np.arange(frame_index * 3, frame_index * 3 + state_values.shape[0], dtype=np.int64)
+        if state_values.shape[0] == 0 or action_values.shape[0] == 0:
+            raise ValueError(
+                f"Parquet state/action must contain subframe 0, got "
+                f"state={state_values.shape}, action={action_values.shape} in {parquet_path}"
+            )
+
+        # Indexed VTLA runs on the 30 Hz subframe-0 timeline. Compact the parquet
+        # representation here so subframes 1/2 are neither exposed downstream nor
+        # retained in the episode cache as flattened Python lists.
+        state_subframe0 = state_values[0]
+        action_subframe0 = action_values[0]
+        tactile_subframe0 = frame_index * 3
 
         rows.append(
             {
-                "observation.state": state_values.reshape(-1).tolist(),
-                "observation.state_columns": state_columns * state_values.shape[0],
-                "action": action_values.reshape(-1).tolist(),
-                "action_columns": action_columns * action_values.shape[0],
-                "state_window_size": int(state_values.shape[0]),
-                "action_chunk_size": int(action_values.shape[0]),
+                "observation.state": state_subframe0.tolist(),
+                "observation.state_columns": state_columns,
+                "action": action_subframe0.tolist(),
+                "action_columns": action_columns,
                 "observation.images.camera_f.path": video_paths[camera_f_key],
                 "observation.images.camera_l.path": video_paths[camera_l_key],
                 "observation.images.camera_f.frame_index": frame_index,
                 "observation.images.camera_l.frame_index": frame_index,
                 f"{left_key}.path": video_paths[left_key],
                 f"{right_key}.path": video_paths[right_key],
-                f"{left_key}.frame_indices": tactile_indices.tolist(),
-                f"{right_key}.frame_indices": tactile_indices.tolist(),
+                f"{left_key}.frame_indices": [tactile_subframe0],
+                f"{right_key}.frame_indices": [tactile_subframe0],
                 "prompt": row_prompt,
                 "task": row_prompt,
             }
@@ -428,26 +436,6 @@ def _read_video_rgb_frames_lerobot(
     return frames
 
 
-def _subframe_offset(current_subframe: int, window: int = 3) -> int:
-    """把 30Hz 帧映射到 90Hz 子帧偏移。
-
-    图像是 30Hz，LeRobot state/action 和触觉是 90Hz。一个 30Hz 时间步对应
-    3 个 90Hz 子帧：
-
-      30Hz frame i -> 90Hz rows 3*i + 0, 3*i + 1, 3*i + 2
-
-    current_subframe 控制选哪一个 90Hz 子帧作为当前状态：
-    - 0：取窗口第 1 个 90Hz 子帧；
-    - 1：取窗口第 2 个，也就是当前 daimon 默认的中间帧；
-    - 2 或 -1：取窗口最后一个，也就是 3*i+2。
-    """
-    if current_subframe < 0:
-        current_subframe = window + current_subframe
-    if current_subframe < 0 or current_subframe >= window:
-        raise ValueError(f"current_subframe out of range: {current_subframe}, window={window}")
-    return current_subframe
-
-
 def _read_lerobot_task_prompt(dataset_dir: Path) -> str:
     """从 LeRobot 风格 meta/tasks 文件里尽量读取任务文本。
 
@@ -566,9 +554,9 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
 
     一个 __getitem__ 样本以 30Hz 图像帧为索引：
     - RGB 图像：30Hz，取 camera_f.mp4 / camera_l.mp4 当前帧；
-    - state：从 LeRobot `observation.state` 里取当前 30Hz 行对应的 90Hz 子帧；
+    - state/action：只取 LeRobot 30Hz 行中的第 0 个子帧；
     - actions：未来 action_horizon 个 30Hz 步，从 LeRobot `action` 字段读取；
-    - tactile defm：保持 90Hz，取截至当前 90Hz 子帧的 tactile_history_frames 帧历史。
+    - tactile defm：取连续 6 个 30Hz 行的第 0 个子帧。
 
     输出字段结构尽量模拟 FTP1 zarr dataset 的 batch 格式，这样后面的训练代码、
     norm stats 代码和模型输入处理可以复用原来的通路。
@@ -584,30 +572,24 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         *,
         split: str = "train",
         episode_dirs: list[_EpisodeSource] | None = None,
-        realtime_gripper_enabled: bool = False,
-        realtime_upsample_factor: int = 3,
     ):
         # data_config 是训练配置或 daimon_compute_norm_stats.py 里手工构造的
         # SimpleNamespace。这里只读取本 dataset 真正需要的字段。
         self.data_config = data_config
         self.action_horizon = int(action_horizon)
-        self.realtime_gripper_enabled = bool(realtime_gripper_enabled)
-        self.realtime_upsample_factor = int(realtime_upsample_factor)
-        if self.realtime_gripper_enabled and self.realtime_upsample_factor != 3:
-            raise ValueError("Daimon realtime gripper training requires a 30Hz-to-90Hz factor of 3")
+        if self.action_horizon != 30:
+            raise ValueError(f"Daimon indexed VTLA requires action_horizon=30, got {self.action_horizon}")
         self.dataset_dirs = _resolve_dataset_dirs(data_config)
         self.dataset_dir = self.dataset_dirs[0]
         self.assets_dir = str(Path(data_config.assets_dirs) / data_config.repo_id)
         self.image_size = int(data_config.image_size)
         self.tactile_history_frames = int(data_config.tactile_history_frames)
+        if self.tactile_history_frames != 6:
+            raise ValueError(
+                f"Daimon indexed VTLA requires six 30Hz tactile history frames, got {self.tactile_history_frames}"
+            )
         self.tactile_modality = str(data_config.tactile_modality)
         self.tactile_sensor_name = str(data_config.tactile_sensor_name)
-        self.current_subframe = int(data_config.current_subframe)
-        if self.realtime_gripper_enabled and self.tactile_history_frames < self.realtime_upsample_factor:
-            raise ValueError(
-                "Realtime gripper training needs at least one complete high-rate tactile interval: "
-                f"history={self.tactile_history_frames}, factor={self.realtime_upsample_factor}"
-            )
         self.max_episode_cache_size = int(getattr(data_config, "max_episode_cache_size", 2))
         self.daimon_video_backend = str(getattr(data_config, "daimon_video_backend", "episode_cache"))
         self.lerobot_video_tolerance_s = float(getattr(data_config, "lerobot_video_tolerance_s", 0.02))
@@ -744,7 +726,6 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             dataset_dir=source.dataset_dir,
             prompt=prompt,
             length_30hz=length_30hz,
-            state_90hz_len=length_30hz * 3,
             right_tactile_len=right_tactile_len,
             left_tactile_len=left_tactile_len,
         )
@@ -780,7 +761,7 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         value_key: str,
         required_columns: tuple[str, ...],
     ) -> np.ndarray:
-        """从 LeRobot state/action 中抽取当前 90Hz 子帧的目标列。
+        """从 LeRobot state/action 中抽取第 0 个 90Hz 子帧的目标列。
 
         daimon LeRobot 行里 `observation.state` 和 `action` 是把 3 个 90Hz 子帧拼在
         一个 30Hz 行中；对应的 `*_columns` 也重复 3 组：
@@ -789,8 +770,8 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
           action: [joint_1..joint_6, gripper,
                    sensor_right_fx..fz, sensor_left_fx..fz, ...]
 
-        这里用 current_subframe 选择第几组 90Hz 子帧。所有力和力矩分量都不进入
-        state/action。
+        indexed VTLA 的 30Hz 时间线只使用每行第 0 个子帧；子帧 1/2 不进入
+        dataset。所有力和力矩分量也不进入 state/action。
         """
         columns_key = "observation.state_columns" if value_key == "observation.state" else "action_columns"
         values = row[value_key]
@@ -800,49 +781,10 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             if name in matches:
                 matches[name].append(i)
 
-        available_windows = [len(indices) for indices in matches.values()]
-        if not available_windows or min(available_windows) <= 0:
+        if not matches or any(not indices for indices in matches.values()):
             missing = [name for name, indices in matches.items() if not indices]
             raise KeyError(f"LeRobot row missing required {value_key} columns: {missing}")
-        offset = _subframe_offset(self.current_subframe, window=min(available_windows))
-
-        selected = []
-        for name in required_columns:
-            if len(matches[name]) <= offset:
-                raise KeyError(f"LeRobot row missing {name} at subframe {offset}")
-            selected.append(float(values[matches[name][offset]]))
-        return np.asarray(selected, dtype=np.float32)
-
-    def _extract_lerobot_value_window(
-        self,
-        row: dict,
-        value_key: str,
-        required_columns: tuple[str, ...],
-    ) -> np.ndarray:
-        """Return all three aligned 90 Hz subframes for realtime supervision."""
-        columns_key = "observation.state_columns" if value_key == "observation.state" else "action_columns"
-        values = row[value_key]
-        columns = row[columns_key]
-        matches = {name: [] for name in required_columns}
-        for column_index, name in enumerate(columns):
-            if name in matches:
-                matches[name].append(column_index)
-        missing = [name for name, indices in matches.items() if not indices]
-        if missing:
-            raise KeyError(f"LeRobot row missing required {value_key} columns: {missing}")
-        window_sizes = {len(indices) for indices in matches.values()}
-        if window_sizes != {self.realtime_upsample_factor}:
-            raise ValueError(
-                f"Realtime {value_key} must contain exactly {self.realtime_upsample_factor} aligned subframes "
-                f"for every selected column, got {sorted(window_sizes)}"
-            )
-        return np.asarray(
-            [
-                [float(values[matches[name][subframe]]) for name in required_columns]
-                for subframe in range(self.realtime_upsample_factor)
-            ],
-            dtype=np.float32,
-        )
+        return np.asarray([float(values[matches[name][0]]) for name in required_columns], dtype=np.float32)
 
     def _load_lerobot_jsonl_episode(self, info: _EpisodeInfo) -> dict:
         """加载标准 LeRobot jsonl episode。
@@ -860,7 +802,6 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         right_key = f"observation.tactile_videos.sensor_right.{self.tactile_modality}"
 
         data = {
-            "rows": rows,
             "robot_joints": np.stack(
                 [self._extract_lerobot_values(row, "observation.state", _STATE_COLUMNS) for row in rows], axis=0
             ),
@@ -879,28 +820,18 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
                 [int(row.get("observation.images.camera_l.frame_index", i)) for i, row in enumerate(rows)],
                 dtype=np.int64,
             ),
-            "left_frame_indices": [
-                np.asarray(row[f"{left_key}.frame_indices"], dtype=np.int64)
-                for row in rows
-            ],
-            "right_frame_indices": [
-                np.asarray(row[f"{right_key}.frame_indices"], dtype=np.int64)
-                for row in rows
-            ],
+            # Keep only subframe 0. Subframes 1/2 never enter the indexed VTLA data path.
+            "left_frame_indices": np.asarray(
+                [int(row[f"{left_key}.frame_indices"][0]) for row in rows], dtype=np.int64
+            ),
+            "right_frame_indices": np.asarray(
+                [int(row[f"{right_key}.frame_indices"][0]) for row in rows], dtype=np.int64
+            ),
             "prompts": [
                 (str(row.get("prompt") or row.get("task") or info.prompt).strip() or info.prompt)
                 for row in rows
             ],
         }
-        if self.realtime_gripper_enabled:
-            data["robot_joint_windows"] = np.stack(
-                [self._extract_lerobot_value_window(row, "observation.state", _STATE_COLUMNS) for row in rows],
-                axis=0,
-            )
-            data["robot_action_windows"] = np.stack(
-                [self._extract_lerobot_value_window(row, "action", _ACTION_COLUMNS) for row in rows],
-                axis=0,
-            )
         if self.daimon_video_backend == "episode_cache":
             data.update(
                 {
@@ -936,21 +867,6 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         frame_idx = int(idx - self.episode_starts[episode_idx])
         return episode_idx, frame_idx
 
-    def _make_tactile_window(self, frames: np.ndarray, current_90hz_idx: int) -> np.ndarray:
-        """截取触觉历史窗口。
-
-        对当前 30Hz 样本，触觉保留 90Hz 高频信息：
-
-          [current_90hz_idx - tactile_history_frames + 1, ..., current_90hz_idx]
-
-        episode 开头历史不足时，用 clip 复制第 0 帧，相当于左侧 padding。这样所有样本
-        都有固定长度，默认 shape 为 (9, 224, 224, 3)。
-        """
-        start = current_90hz_idx - self.tactile_history_frames + 1
-        indices = np.arange(start, current_90hz_idx + 1, dtype=np.int64)
-        indices = np.clip(indices, 0, len(frames) - 1)
-        return frames[indices]
-
     def _read_camera_frame(self, episode: dict, key: str, frame_idx: int) -> np.ndarray:
         if self.daimon_video_backend == "episode_cache":
             return episode[key][frame_idx]
@@ -964,13 +880,19 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             video_backend=self.lerobot_video_backend,
         )[0]
 
-    def _read_tactile_window(self, episode: dict, key: str, current_90hz_idx: int, total_frames: int) -> np.ndarray:
-        if self.daimon_video_backend == "episode_cache":
-            return self._make_tactile_window(episode[key], current_90hz_idx)
-
-        start = current_90hz_idx - self.tactile_history_frames + 1
-        indices = np.arange(start, current_90hz_idx + 1, dtype=np.int64)
+    def _read_tactile_history(self, episode: dict, key: str, current_frame_30hz: int, total_frames: int) -> np.ndarray:
+        """Read six consecutive 30 Hz observations, always using subframe 0."""
+        row_indices = np.arange(
+            current_frame_30hz - self.tactile_history_frames + 1,
+            current_frame_30hz + 1,
+            dtype=np.int64,
+        )
+        index_key = "left_frame_indices" if key == "left_defm" else "right_frame_indices"
+        row_indices = np.clip(row_indices, 0, len(episode[index_key]) - 1)
+        indices = np.asarray(episode[index_key][row_indices], dtype=np.int64)
         indices = np.clip(indices, 0, total_frames - 1)
+        if self.daimon_video_backend == "episode_cache":
+            return episode[key][indices]
         return _read_video_rgb_frames_lerobot(
             episode[f"{key}_path"],
             indices,
@@ -1032,9 +954,15 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         mask[:, gripper_indices[0]] = 1.0
         return mapped, mask
 
-    def _make_action_loss_weights(self, action_mask: np.ndarray) -> np.ndarray:
-        """Return unit loss weights on valid joint/gripper action slots."""
-        return np.asarray(action_mask, dtype=np.float32).copy()
+    def _make_action_loss_weights(self, action_mask: np.ndarray, action_index: int) -> np.ndarray:
+        """Weight valid steps before ``action_index`` by 0.5 and the rest by 1.0."""
+        weights = np.asarray(action_mask, dtype=np.float32).copy()
+        if weights.ndim != 2:
+            raise ValueError(f"action_mask must have shape (T,D), got {weights.shape}")
+        if not 0 <= action_index < weights.shape[0]:
+            raise ValueError(f"action_index must be in [0, {weights.shape[0]}), got {action_index}")
+        weights[:action_index] *= 0.5
+        return weights
 
     def _raw_state_at(self, episode: dict, frame_idx_30hz: int) -> np.ndarray:
         """读取某个 30Hz 帧对应的原始 7 维 robot state。"""
@@ -1074,144 +1002,54 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             actions[..., :DAIMON_ARM_JOINT_DIM] -= state[:DAIMON_ARM_JOINT_DIM]
         return actions
 
-    def _current_tactile_index(self, episode: dict, frame_idx_30hz: int, side: str) -> int:
-        """返回触觉历史窗口的当前 90Hz 帧号。"""
-        key = "left_frame_indices" if side == "left" else "right_frame_indices"
-        indices = episode[key][frame_idx_30hz]
-        offset = _subframe_offset(self.current_subframe, window=len(indices))
-        return int(indices[offset])
-
-    def _realtime_tactile_index(self, episode: dict, frame_idx_30hz: int, action_index: int, side: str) -> int:
-        """Return the newest causal 90 Hz tactile frame at a realtime restart."""
-        if action_index == 0:
-            return self._current_tactile_index(episode, frame_idx_30hz, side)
-        completed_frame = frame_idx_30hz + action_index - 1
-        key = "left_frame_indices" if side == "left" else "right_frame_indices"
-        indices = np.asarray(episode[key][completed_frame], dtype=np.int64)
-        if indices.shape != (self.realtime_upsample_factor,):
-            raise ValueError(
-                f"Realtime tactile indices must have shape ({self.realtime_upsample_factor},), got {indices.shape}"
-            )
-        if np.any(np.diff(indices) != 1):
-            raise ValueError(f"Realtime tactile frame indices must be consecutive, got {indices.tolist()}")
-        return int(indices[-1])
-
     def __len__(self) -> int:
         return self.total_len
 
-    def _add_realtime_gripper_fields(
-        self,
-        sample: dict,
-        *,
-        episode: dict,
-        info: _EpisodeInfo,
-        frame_idx: int,
-        raw_state: np.ndarray,
-        left_tactile: np.ndarray,
-        right_tactile: np.ndarray,
-    ) -> None:
-        """Attach opt-in fixed-timeline targets for the second-stage planner."""
-        valid_coarse_steps = min(self.action_horizon, info.length_30hz - frame_idx)
-        if valid_coarse_steps <= 0:
-            raise ValueError(f"No executable action remains at frame {frame_idx}")
-        action_index = int(np.random.randint(0, valid_coarse_steps))
-
-        coarse_indices = np.arange(frame_idx, frame_idx + self.action_horizon, dtype=np.int64)
-        coarse_indices = np.clip(coarse_indices, 0, info.length_30hz - 1)
-        raw_high_rate_actions = episode["robot_action_windows"][coarse_indices].reshape(
-            self.action_horizon * self.realtime_upsample_factor,
-            DAIMON_ACTION_DIM,
-        )
-        represented_high_rate_actions = self._convert_actions_to_configured_joint_rep(
-            raw_state,
-            raw_high_rate_actions,
-        )
-        target_actions, target_mask = self._map_action_to_ftp1_layout(represented_high_rate_actions)
-
-        coarse_valid_mask = np.arange(self.action_horizon, dtype=np.int64) < valid_coarse_steps
-        temporal_valid_mask = np.repeat(coarse_valid_mask, self.realtime_upsample_factor)
-        execution_mask = temporal_valid_mask & (
-            np.arange(len(temporal_valid_mask), dtype=np.int64)
-            >= action_index * self.realtime_upsample_factor
-        )
-        target_mask *= execution_mask[:, None]
-
-        if action_index == 0:
-            planner_state = sample["state"].copy()
-            planner_left_tactile = left_tactile
-            planner_right_tactile = right_tactile
-        else:
-            completed_frame = frame_idx + action_index - 1
-            completed_state = episode["robot_joint_windows"][completed_frame, -1]
-            planner_state, _ = self._map_state_to_ftp1_layout(completed_state)
-            left_index = self._realtime_tactile_index(episode, frame_idx, action_index, "left")
-            right_index = self._realtime_tactile_index(episode, frame_idx, action_index, "right")
-            if left_index >= info.left_tactile_len or right_index >= info.right_tactile_len:
-                raise ValueError(
-                    "Realtime tactile alignment exceeds the available video instead of forming a causal window: "
-                    f"left={left_index}/{info.left_tactile_len}, right={right_index}/{info.right_tactile_len}"
-                )
-            planner_left_tactile = self._read_tactile_window(
-                episode,
-                "left_defm",
-                left_index,
-                info.left_tactile_len,
-            )
-            planner_right_tactile = self._read_tactile_window(
-                episode,
-                "right_defm",
-                right_index,
-                info.right_tactile_len,
-            )
-
-        sample.update(
-            {
-                "planner_state": planner_state,
-                "planner_tactile": {
-                    "left_left_defm": planner_left_tactile[:, None, ...],
-                    "left_right_defm": planner_right_tactile[:, None, ...],
-                },
-                "planner_target_actions": target_actions,
-                "planner_target_mask": target_mask,
-                "planner_nominal_valid_mask": coarse_valid_mask,
-                "planner_execution_mask": execution_mask,
-                "planner_action_index": np.asarray(action_index, dtype=np.int64),
-            }
-        )
-
     def __getitem__(self, idx: SupportsIndex) -> dict:
+        return self.get_indexed_sample(idx, int(np.random.randint(0, self.action_horizon)))
+
+    def get_indexed_sample(self, idx: SupportsIndex, action_index: int) -> dict:
         """返回一个 FTP1 训练样本。
 
         主要输出字段：
         - image: 两路 RGB 图像，key 名带 _0 是为了兼容 FTP1 原有多历史帧命名；
-        - tactile: 左/右夹爪 defm 触觉历史，shape 为 (T, N, H, W, C)，默认 (9,1,224,224,3)；
+        - tactile: 左/右夹爪连续 6 个 30Hz subframe-0 历史，shape 为 (6,N,H,W,C)；
         - tactile_function_area: 每个触觉 token 的位置编号，daimon 左/右分别用 0/1；
         - state: 当前 7 维 robot state 映射后的 FTP1 大布局；
         - actions: 未来 action_horizon 个 30Hz 动作，同样映射到 FTP1 大布局；
         - action_mask: 标出 actions 中哪些维度是真实监督，未使用槽位不参与 loss。
-        - action_loss_weight: joint/gripper 有效槽位为 1，其余为 0。
+        - action_loss_weight: index 前的有效槽位为 0.5，index 起为 1，无效槽位为 0。
         """
         idx = int(idx)
         episode_idx, frame_idx = self._global_to_episode_frame(idx)
         episode = self._load_episode(episode_idx)
         info = self.episode_infos[episode_idx]
 
-        raw_state = self._raw_state_at(episode, frame_idx)
-        state, _ = self._map_state_to_ftp1_layout(raw_state)
+        if isinstance(action_index, (bool, np.bool_)) or not isinstance(action_index, (int, np.integer)):
+            raise TypeError(f"action_index must be an integer, got {type(action_index).__name__}")
+        action_index = int(action_index)
+        if not 0 <= action_index < self.action_horizon:
+            raise ValueError(f"action_index must be in [0, {self.action_horizon}), got {action_index}")
+        indexed_frame_idx = min(frame_idx + action_index, info.length_30hz - 1)
+        initial_raw_state = self._raw_state_at(episode, frame_idx)
+        indexed_raw_state = self._raw_state_at(episode, indexed_frame_idx)
+        state, _ = self._map_state_to_ftp1_layout(indexed_raw_state)
 
         # actions 是未来 action_horizon 个 30Hz 步。episode 尾部不够长时，用最后一帧
         # padding，保持训练 batch 中 action 序列长度固定。
         action_indices = np.arange(frame_idx, frame_idx + self.action_horizon, dtype=np.int64)
         action_indices = np.clip(action_indices, 0, info.length_30hz - 1)
         raw_actions = np.stack([self._raw_action_at(episode, int(i)) for i in action_indices], axis=0)
-        raw_actions = self._convert_actions_to_configured_joint_rep(raw_state, raw_actions)
+        raw_actions = self._convert_actions_to_configured_joint_rep(initial_raw_state, raw_actions)
         actions, action_mask = self._map_action_to_ftp1_layout(raw_actions)
-        action_loss_weight = self._make_action_loss_weights(action_mask)
+        action_loss_weight = self._make_action_loss_weights(action_mask, action_index)
 
-        left_tactile_idx = self._current_tactile_index(episode, frame_idx, "left")
-        right_tactile_idx = self._current_tactile_index(episode, frame_idx, "right")
-        left_tactile = self._read_tactile_window(episode, "left_defm", left_tactile_idx, info.left_tactile_len)
-        right_tactile = self._read_tactile_window(episode, "right_defm", right_tactile_idx, info.right_tactile_len)
+        left_tactile = self._read_tactile_history(
+            episode, "left_defm", indexed_frame_idx, info.left_tactile_len
+        )
+        right_tactile = self._read_tactile_history(
+            episode, "right_defm", indexed_frame_idx, info.right_tactile_len
+        )
 
         front_frame_idx = int(episode["front_frame_indices"][frame_idx])
         left_camera_frame_idx = int(episode["left_camera_frame_indices"][frame_idx])
@@ -1258,46 +1096,16 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             "actions": actions,
             "action_mask": action_mask,
             "action_loss_weight": action_loss_weight,
+            "action_index": np.asarray(action_index, dtype=np.int64),
             "prompt": prompt,
             "domain_name": self.domain_name,
         }
-        if self.realtime_gripper_enabled:
-            self._add_realtime_gripper_fields(
-                sample,
-                episode=episode,
-                info=info,
-                frame_idx=frame_idx,
-                raw_state=raw_state,
-                left_tactile=left_tactile,
-                right_tactile=right_tactile,
-            )
         if not self.skip_normalization:
             # 训练时默认返回归一化后的样本；计算 norm stats 或生成 tactile config 时
             # 会临时跳过归一化，直接使用原始数据。
             if self.norm_stats is None:
                 raise ValueError("daimon norm stats not found. Please run load_norm_stats() first.")
             sample = apply_norm_stats(sample, self.norm_stats, unnormalize=False)
-            if self.realtime_gripper_enabled:
-                planner_inputs = apply_norm_stats(
-                    {
-                        "state": sample["planner_state"],
-                        "tactile": sample["planner_tactile"],
-                        "tactile_function_area": sample["tactile_function_area"],
-                        "tactile_sensor": sample["tactile_sensor"],
-                        "tactile_type": sample["tactile_type"],
-                    },
-                    self.norm_stats,
-                    unnormalize=False,
-                    use_keys=["state", "tactile"],
-                )
-                sample["planner_state"] = planner_inputs["state"]
-                sample["planner_tactile"] = planner_inputs["tactile"]
-                sample["planner_target_actions"] = apply_norm_stats(
-                    {"actions": sample["planner_target_actions"]},
-                    self.norm_stats,
-                    unnormalize=False,
-                    use_keys=["actions"],
-                )["actions"]
         return sample
 
     def set_sample_ratio(self, sample_ratio: float) -> None:
@@ -1322,8 +1130,6 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             self.data_config,
             self.action_horizon,
             split="val",
-            realtime_gripper_enabled=self.realtime_gripper_enabled,
-            realtime_upsample_factor=self.realtime_upsample_factor,
         )
 
     def generate_norm_stats(
@@ -1430,16 +1236,23 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             episode = cached_episode
             info = self.episode_infos[episode_idx]
 
-            raw_state = self._raw_state_at(episode, frame_idx)
-            state, _ = self._map_state_to_ftp1_layout(raw_state)
+            initial_raw_state = self._raw_state_at(episode, frame_idx)
+            # State depends on action_index, so normalization must use the exact
+            # categorical marginal instead of coupling index to global_idx. This
+            # materialized fallback is used for quantiles/per-time stats; the normal
+            # zscore+t0 path performs the same accumulation in streaming form.
+            for norm_action_index in range(self.action_horizon):
+                indexed_frame_idx = min(frame_idx + norm_action_index, info.length_30hz - 1)
+                indexed_raw_state = self._raw_state_at(episode, indexed_frame_idx)
+                state, _ = self._map_state_to_ftp1_layout(indexed_raw_state)
+                pending_states.append(state)
 
             action_indices = np.arange(frame_idx, frame_idx + self.action_horizon, dtype=np.int64)
             action_indices = np.clip(action_indices, 0, info.length_30hz - 1)
             raw_actions = np.stack([self._raw_action_at(episode, int(i)) for i in action_indices], axis=0)
-            raw_actions = self._convert_actions_to_configured_joint_rep(raw_state, raw_actions)
+            raw_actions = self._convert_actions_to_configured_joint_rep(initial_raw_state, raw_actions)
             actions, action_mask = self._map_action_to_ftp1_layout(raw_actions)
 
-            pending_states.append(state)
             pending_actions.append(actions)
             pending_action_masks.append(action_mask)
             if len(pending_actions) >= batch_size:
@@ -1526,15 +1339,24 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             episode = cached_episode
             info = self.episode_infos[episode_idx]
 
-            raw_state = self._raw_state_at(episode, frame_idx)
-            state, _ = self._map_state_to_ftp1_layout(raw_state)
+            initial_raw_state = self._raw_state_at(episode, frame_idx)
             action_indices = np.arange(frame_idx, frame_idx + self.action_horizon, dtype=np.int64)
             action_indices = np.clip(action_indices, 0, info.length_30hz - 1)
             raw_actions = np.stack([self._raw_action_at(episode, int(i)) for i in action_indices], axis=0)
-            represented_actions = self._convert_actions_to_configured_joint_rep(raw_state, raw_actions)
+            represented_actions = self._convert_actions_to_configured_joint_rep(initial_raw_state, raw_actions)
             actions, action_mask = self._map_action_to_ftp1_layout(represented_actions)
 
-            state_accumulator.update(state[..., norm_dim])
+            indexed_frames = np.clip(
+                frame_idx + np.arange(self.action_horizon, dtype=np.int64),
+                0,
+                info.length_30hz - 1,
+            )
+            indexed_states = np.stack(
+                [self._raw_state_at(episode, int(indexed_frame)) for indexed_frame in indexed_frames],
+                axis=0,
+            )
+            mapped_states, _ = self._map_state_to_ftp1_layout(indexed_states)
+            state_accumulator.update(mapped_states[..., norm_dim])
             action_accumulator.update(actions[..., norm_dim], action_mask[..., norm_dim])
 
         tactile_params = {"left_left_defm": "image_norm", "left_right_defm": "image_norm"}

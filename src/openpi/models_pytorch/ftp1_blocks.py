@@ -316,7 +316,8 @@ class SharedImageChunkEncoder(nn.Module):
     They are always created or not created together.
     """
     def __init__(self, embed_dim: int, token_dim: int, shared_chunk_config=None,
-                 load_t3_pretrained_checkpoint=False, cache_t3_pretrained_checkpoint_dir=None):
+                 load_t3_pretrained_checkpoint=False, cache_t3_pretrained_checkpoint_dir=None,
+                 temporal_fusion=False):
         """
         Args:
             embed_dim: Embedding dimension (default 768)
@@ -326,6 +327,11 @@ class SharedImageChunkEncoder(nn.Module):
         super().__init__()
         if shared_chunk_config is None:
             shared_chunk_config = T3SharedChunkConfig()
+        if embed_dim != shared_chunk_config.embed_dim:
+            raise ValueError(
+                "SharedImageChunkEncoder embed_dim must match shared_chunk_config.embed_dim, "
+                f"got {embed_dim} and {shared_chunk_config.embed_dim}"
+            )
         
         # 图像触觉先由每个 sensor 自己的 ViTEncoder 提取 patch token；
         # 然后统一进入 shared_chunk_encoder 做跨 sensor 共享的二阶段汇聚。
@@ -346,6 +352,26 @@ class SharedImageChunkEncoder(nn.Module):
         )
         # Create projector from embed_dim to token_dim
         self.image_proj = nn.Linear(shared_chunk_config.embed_dim, token_dim)
+        self.temporal_fusion = bool(temporal_fusion)
+        self.temporal_attention = nn.ModuleDict()
+        self.temporal_norm = nn.ModuleDict()
+        if self.temporal_fusion:
+            # The shared T3 chunk has nine layers. Following the pi-MEM cadence,
+            # corresponding spatial patches exchange causal temporal information
+            # after layers 4 and 8. Only the latest-frame tokens leave this encoder.
+            for layer_index in range(3, len(self.shared_chunk_encoder.blocks), 4):
+                key = str(layer_index)
+                self.temporal_attention[key] = nn.MultiheadAttention(
+                    embed_dim,
+                    shared_chunk_config.num_heads,
+                    batch_first=True,
+                )
+                self.temporal_norm[key] = nn.LayerNorm(embed_dim)
+                # Preserve the pretrained spatial encoder at initialization. The
+                # temporal residual becomes active as out_proj learns during training.
+                nn.init.zeros_(self.temporal_attention[key].out_proj.weight)
+                if self.temporal_attention[key].out_proj.bias is not None:
+                    nn.init.zeros_(self.temporal_attention[key].out_proj.bias)
     
     def forward(self, tokens: torch.Tensor) -> torch.Tensor:
         """
@@ -364,6 +390,94 @@ class SharedImageChunkEncoder(nn.Module):
         tokens_cls = self.image_proj(tokens_cls)  # (B, token_dim)
         
         return tokens_cls
+
+    @staticmethod
+    def _temporal_position_embedding(length: int, width: int, *, device, dtype) -> torch.Tensor:
+        positions = torch.arange(length, device=device, dtype=torch.float32)[:, None]
+        frequencies = torch.exp(
+            torch.arange(0, width, 2, device=device, dtype=torch.float32)
+            * (-math.log(10_000.0) / width)
+        )
+        embedding = torch.zeros(length, width, device=device, dtype=torch.float32)
+        embedding[:, 0::2] = torch.sin(positions * frequencies)
+        embedding[:, 1::2] = torch.cos(positions * frequencies[: embedding[:, 1::2].shape[1]])
+        return embedding.to(dtype=dtype)
+
+    def forward_temporal(self, tokens: torch.Tensor) -> torch.Tensor:
+        """Fuse corresponding patches over time and return one current-frame token per area.
+
+        Args:
+            tokens: ``(B, T, N, P, D)`` patch tokens from the sensor ViT.
+        Returns:
+            ``(B, N, token_dim)`` current-frame tactile tokens.
+        """
+        if not self.temporal_fusion:
+            raise RuntimeError("forward_temporal requires temporal_fusion=True")
+        if tokens.ndim != 5:
+            raise ValueError(f"Expected tactile patch tokens with shape (B,T,N,P,D), got {tokens.shape}")
+        batch_size, history, areas, patches, width = tokens.shape
+        temporal_pos = self._temporal_position_embedding(
+            history,
+            width,
+            device=tokens.device,
+            dtype=tokens.dtype,
+        )
+        causal_mask = torch.triu(
+            torch.ones(history, history, dtype=torch.bool, device=tokens.device),
+            diagonal=1,
+        )
+
+        for layer_index, block in enumerate(self.shared_chunk_encoder.blocks):
+            tokens = block(tokens.reshape(batch_size * history * areas, patches, width)).reshape(
+                batch_size, history, areas, patches, width
+            )
+            key = str(layer_index)
+            if key in self.temporal_attention:
+                temporal_tokens = tokens.permute(0, 2, 3, 1, 4).reshape(
+                    batch_size * areas * patches,
+                    history,
+                    width,
+                )
+                normalized = self.temporal_norm[key](temporal_tokens)
+                normalized = normalized + temporal_pos.view(1, history, width)
+                temporal_update, _ = self.temporal_attention[key](
+                    normalized,
+                    normalized,
+                    normalized,
+                    attn_mask=causal_mask,
+                    need_weights=False,
+                )
+                temporal_tokens = temporal_tokens + temporal_update
+                tokens = temporal_tokens.reshape(batch_size, areas, patches, history, width).permute(
+                    0, 3, 1, 2, 4
+                )
+
+        current_tokens = self.shared_chunk_encoder.norm(tokens[:, -1])
+        current_cls = current_tokens[:, :, 0, :]
+        return self.image_proj(current_cls)
+
+
+def _validate_temporal_shared_checkpoint(
+    encoder: SharedImageChunkEncoder,
+    missing: list[str] | set[str],
+    unexpected: list[str] | set[str],
+) -> list[str]:
+    """Allow only a fully old (no temporal tensors) or fully new shared checkpoint."""
+    allowed_prefixes = ("temporal_attention.", "temporal_norm.")
+    expected_temporal = {
+        key for key in encoder.state_dict() if key.startswith(allowed_prefixes)
+    }
+    missing_set = set(missing)
+    unexpected_set = set(unexpected)
+    missing_temporal = {key for key in missing_set if key.startswith(allowed_prefixes)}
+    invalid_missing = missing_set - missing_temporal
+    partial_temporal = bool(missing_temporal) and missing_temporal != expected_temporal
+    if invalid_missing or unexpected_set or partial_temporal:
+        raise RuntimeError(
+            "Incompatible shared image chunk checkpoint: "
+            f"missing={sorted(missing_set)}, unexpected={sorted(unexpected_set)}"
+        )
+    return sorted(missing_temporal)
 
 
 class TactileDataEncoder(nn.Module):
@@ -594,6 +708,8 @@ class FTP1HptTactileEncoder(nn.Module):
         self.input_config_path = config.tactile_input_config_file
         self.token_dim = token_dim
         self.tokenizer_config = config.tactile_tokenizer_config
+        self.tactile_history_frames = config.tactile_history_frames
+        self.temporal_fusion = bool(config.tactile_temporal_fusion)
         self.total_num_tactile_tokens = 2 * self.tokenizer_config.single_hand_num_tactile_areas
         self.func_area_idx_embedding = nn.Embedding(self.total_num_tactile_tokens, token_dim)
         
@@ -627,7 +743,8 @@ class FTP1HptTactileEncoder(nn.Module):
                 token_dim=token_dim,
                 shared_chunk_config=shared_chunk_config,
                 load_t3_pretrained_checkpoint=self.tokenizer_config.load_t3_pretrained_checkpoint,
-                cache_t3_pretrained_checkpoint_dir=self.tokenizer_config.cache_t3_pretrained_checkpoint_dir
+                cache_t3_pretrained_checkpoint_dir=self.tokenizer_config.cache_t3_pretrained_checkpoint_dir,
+                temporal_fusion=config.tactile_temporal_fusion,
             )
             
             # Freeze shared chunk encoder (t3_chunk) if frozen_shared_chunk is True
@@ -728,17 +845,57 @@ class FTP1HptTactileEncoder(nn.Module):
                     True means valid tactile token, False means padded blank token.
         """
         tactile_keys = list(tactiles.keys())
-        batch_size = tactiles[tactile_keys[0]].shape[0]
-        device = tactiles[tactile_keys[0]].device
-        T = tactiles[tactile_keys[0]].shape[1]
+        if not tactile_keys:
+            raise ValueError("At least one tactile input is required")
+        if not isinstance(tactile_function_areas, dict) or not isinstance(tactile_sensors, dict):
+            raise ValueError("tactile_function_areas and tactile_sensors must be dictionaries")
+        first_tactile = tactiles[tactile_keys[0]]
+        if first_tactile.ndim < 3:
+            raise ValueError(f"Tactile inputs must have shape (B,T,N,...), got {first_tactile.shape}")
+        batch_size = first_tactile.shape[0]
+        device = first_tactile.device
+        input_history = first_tactile.shape[1]
+        if self.temporal_fusion and input_history != self.tactile_history_frames:
+            raise ValueError(
+                f"Temporal tactile encoder expects {self.tactile_history_frames} frames, got {input_history}"
+            )
+        T = 1 if self.temporal_fusion else input_history
         
         # function_areas 表示每个 N 位置对应全局 tactile token 网格中的哪个区域。
         # 这里要求形状为 (B, N)，虽然通常同一 batch 内所有样本属于同一 domain，
         # function area 顺序也相同，但仍保留 batch 维方便数据管线统一。
-        # Assert that all tactile_function_areas have shape (B, N)
+        # Validate the shared batch/history contract explicitly. Assertions are
+        # avoided here because optimized Python execution can disable them.
         for tactile_key in tactile_keys:
+            tactile_data = tactiles[tactile_key]
+            if tactile_data.ndim < 3:
+                raise ValueError(f"tactile[{tactile_key!r}] must have shape (B,T,N,...), got {tactile_data.shape}")
+            if tactile_data.shape[0] != batch_size or tactile_data.shape[1] != input_history:
+                raise ValueError(
+                    f"tactile[{tactile_key!r}] batch/history mismatch: got {tactile_data.shape[:2]}, "
+                    f"expected {(batch_size, input_history)}"
+                )
+            if tactile_data.device != device:
+                raise ValueError(
+                    f"tactile[{tactile_key!r}] device mismatch: got {tactile_data.device}, expected {device}"
+                )
             func_areas = tactile_function_areas[tactile_key]
-            assert func_areas.dim() == 2, f"tactile_function_areas[{tactile_key}] must have shape (B, N), got {func_areas.shape}"
+            expected_area_shape = (batch_size, tactile_data.shape[2])
+            if tuple(func_areas.shape) != expected_area_shape:
+                raise ValueError(
+                    f"tactile_function_areas[{tactile_key!r}] must have shape {expected_area_shape}, "
+                    f"got {tuple(func_areas.shape)}"
+                )
+            if func_areas.device != device:
+                raise ValueError(
+                    f"tactile_function_areas[{tactile_key!r}] device mismatch: "
+                    f"got {func_areas.device}, expected {device}"
+                )
+            if len(tactile_sensors[tactile_key]) != batch_size:
+                raise ValueError(
+                    f"tactile_sensors[{tactile_key!r}] must contain {batch_size} entries, "
+                    f"got {len(tactile_sensors[tactile_key])}"
+                )
         
         # Initialize output tokens/masks:
         # - token values for missing areas are strict zeros (non-learnable blank)
@@ -754,7 +911,6 @@ class FTP1HptTactileEncoder(nn.Module):
             sensors = tactile_sensors[tactile_key]  # List of length B, each element is a list of strings ["daimon"]
             
             B, T_data, N = tactile_data.shape[:3]
-            assert T_data == T, f"Time dimension mismatch: {T_data} != {T}"
             
             # domain_batch_split=True 时，一个 batch 内样本来自同一个 domain。
             # 因此 sensor/function_areas 可以用第一个样本代表整个 batch。
@@ -843,9 +999,23 @@ class FTP1HptTactileEncoder(nn.Module):
                     )
                 # encoded_tokens shape: (B, T, N, num_patches+1, embed_dim)
                 B_tokens, T_tokens, N_tokens, num_patches_plus_one, embed_dim = encoded_tokens.shape
-                tokens_flat = encoded_tokens.reshape(B_tokens * T_tokens * N_tokens, num_patches_plus_one, embed_dim)
-                tokens_cls = self.shared_image_chunk_encoder(tokens_flat)  # (B*T*N, token_dim)
-                encoded_tokens = tokens_cls.reshape(B_tokens, T_tokens, N_tokens, self.token_dim)  #[1,9,1,512]
+                if self.shared_image_chunk_encoder.temporal_fusion:
+                    if T_tokens != self.tactile_history_frames:
+                        raise ValueError(
+                            f"Temporal tactile encoder expects {self.tactile_history_frames} frames, got {T_tokens}"
+                        )
+                    encoded_tokens = self.shared_image_chunk_encoder.forward_temporal(encoded_tokens).unsqueeze(1)
+                else:
+                    tokens_flat = encoded_tokens.reshape(
+                        B_tokens * T_tokens * N_tokens, num_patches_plus_one, embed_dim
+                    )
+                    tokens_cls = self.shared_image_chunk_encoder(tokens_flat)  # (B*T*N, token_dim)
+                    encoded_tokens = tokens_cls.reshape(B_tokens, T_tokens, N_tokens, self.token_dim)
+            elif self.temporal_fusion:
+                # pi-MEM fusion is defined for image patch tokens. Other tactile
+                # tokenizers still need current-time semantics when a mixed-domain
+                # batch uses the same one-frame output contract.
+                encoded_tokens = encoded_tokens[:, -1:]
             
             # encoded_tokens 当前只覆盖 tactile_key 对应的 N 个 function area。
             # 下面把它们写入统一的 output_tokens[:, :, total_num_tactile_tokens, :] 网格。
@@ -1021,7 +1191,22 @@ class FTP1HptTactileEncoder(nn.Module):
             shared_chunk_path = checkpoint_dir / "shared_image_chunk_encoder.safetensors"
             if shared_chunk_path.exists():
                 if self.shared_image_chunk_encoder is not None:
-                    safetensors.torch.load_model(self.shared_image_chunk_encoder, shared_chunk_path)
+                    missing, unexpected = safetensors.torch.load_model(
+                        self.shared_image_chunk_encoder,
+                        shared_chunk_path,
+                        strict=not self.temporal_fusion,
+                    )
+                    if self.temporal_fusion:
+                        missing_temporal = _validate_temporal_shared_checkpoint(
+                            self.shared_image_chunk_encoder,
+                            missing,
+                            unexpected,
+                        )
+                        if missing_temporal:
+                            logging.warning(
+                                "Initialized temporal tactile layers because the checkpoint predates them: %s",
+                                missing_temporal,
+                            )
                     logging.info("Loaded shared_image_chunk_encoder checkpoint (includes shared_chunk and image_proj)")                    
                     # Re-apply frozen_shared_chunk setting after loading weights
                     # This ensures that requires_grad is correctly set even if the checkpoint was saved with different settings

@@ -674,10 +674,9 @@ class DaimonLeRobotDataConfig(DataConfig):
     data_dirs: list[str] = dataclasses.field(default_factory=list)
     prompt: str = ""
     image_size: int = 224
-    tactile_history_frames: int = 9
+    tactile_history_frames: int = 6
     tactile_modality: str = "defm"
     tactile_sensor_name: str = "daimon"
-    current_subframe: int = 1
     max_episode_cache_size: int = 2
     daimon_video_backend: Literal["episode_cache", "lerobot"] = "episode_cache"
     lerobot_video_tolerance_s: float = 0.02
@@ -724,10 +723,9 @@ class TransformDaimonLeRobotDataConfig(DataConfigFactory):
     data_dirs: list[str] = dataclasses.field(default_factory=list)
     prompt: str = ""
     image_size: int = 224
-    tactile_history_frames: int = 9
+    tactile_history_frames: int = 6
     tactile_modality: str = "defm"
     tactile_sensor_name: str = "daimon"
-    current_subframe: int = 1
     max_episode_cache_size: int = 2
     daimon_video_backend: Literal["episode_cache", "lerobot"] = "episode_cache"
     lerobot_video_tolerance_s: float = 0.02
@@ -753,7 +751,6 @@ class TransformDaimonLeRobotDataConfig(DataConfigFactory):
             tactile_history_frames=self.tactile_history_frames,
             tactile_modality=self.tactile_modality,
             tactile_sensor_name=self.tactile_sensor_name,
-            current_subframe=self.current_subframe,
             max_episode_cache_size=self.max_episode_cache_size,
             daimon_video_backend=self.daimon_video_backend,
             lerobot_video_tolerance_s=self.lerobot_video_tolerance_s,
@@ -775,10 +772,9 @@ class FTP1TrainConfig(TrainConfig):
     data_dirs: list[str] = dataclasses.field(default_factory=list)
     prompt: str = ""
     image_size: int = 224
-    tactile_history_frames: int = 9
+    tactile_history_frames: int = 6
     tactile_modality: str = "defm"
     tactile_sensor_name: str = "daimon"
-    current_subframe: int = 1
     max_episode_cache_size: int = 2
     daimon_video_backend: Literal["episode_cache", "lerobot"] = "episode_cache"
     lerobot_video_tolerance_s: float = 0.02
@@ -869,7 +865,6 @@ class FTP1TrainConfig(TrainConfig):
                     tactile_history_frames=self.tactile_history_frames,
                     tactile_modality=self.tactile_modality,
                     tactile_sensor_name=self.tactile_sensor_name,
-                    current_subframe=self.current_subframe,
                     max_episode_cache_size=self.max_episode_cache_size,
                     daimon_video_backend=self.daimon_video_backend,
                     lerobot_video_tolerance_s=self.lerobot_video_tolerance_s,
@@ -953,7 +948,6 @@ class FTP1TrainConfig(TrainConfig):
                 tactile_history_frames=self.tactile_history_frames,
                 tactile_modality=self.tactile_modality,
                 tactile_sensor_name=self.tactile_sensor_name,
-                current_subframe=self.current_subframe,
                 max_episode_cache_size=self.max_episode_cache_size,
                 daimon_video_backend=self.daimon_video_backend,
                 lerobot_video_tolerance_s=self.lerobot_video_tolerance_s,
@@ -980,6 +974,11 @@ class FTP1TrainConfig(TrainConfig):
             model_updates["action_dim"] = calculated_action_dim
         if isinstance(self.model, FTP1ModelConfig) and self.model.disable_history != self.disable_history:
             model_updates["disable_history"] = self.disable_history
+        if (
+            isinstance(self.model, FTP1ModelConfig)
+            and self.model.tactile_history_frames != self.tactile_history_frames
+        ):
+            model_updates["tactile_history_frames"] = self.tactile_history_frames
         if model_updates:
             object.__setattr__(self, "model", dataclasses.replace(self.model, **model_updates))
         self.model.set_single_hand_num_tactile_areas(self.single_hand_num_tactile_areas)
@@ -1023,6 +1022,11 @@ class FTP1TrainConfig(TrainConfig):
             model_updates["action_dim"] = calculated_action_dim
         if isinstance(self.model, FTP1ModelConfig) and self.model.disable_history != self.disable_history:
             model_updates["disable_history"] = self.disable_history
+        if (
+            isinstance(self.model, FTP1ModelConfig)
+            and self.model.tactile_history_frames != self.tactile_history_frames
+        ):
+            model_updates["tactile_history_frames"] = self.tactile_history_frames
         # Set assets_dir from assets_base_dir if not already set
         if isinstance(self.model, FTP1ModelConfig) and self.model.assets_dir is None:
             model_updates["assets_dir"] = self.assets_base_dir
@@ -1046,7 +1050,6 @@ NORM_PARAMS_SNAPSHOT_KEYS = (
     "tactile_history_frames",
     "tactile_modality",
     "tactile_sensor_name",
-    "current_subframe",
     "action_horizon",
     "single_arm_action_rep_dim",
     "reserved_action_dim",

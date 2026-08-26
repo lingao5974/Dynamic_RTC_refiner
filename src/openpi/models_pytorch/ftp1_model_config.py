@@ -25,7 +25,7 @@ FTP1_RESERVED_ACTION_DIM = 15
 # Total action dimension = 2 * (9dof-wrist-dim + arm-joint-dim + hand-dim) + 9 (9dof-head-dim) + reserved-dim = 2 * 48 + 9 + 15 = 120
 # FTP1_ACTION_DIM = 2 * FTP1_SINGLE_ARM_ACTION_REP_DIM + 9 + FTP1_RESERVED_ACTION_DIM
 
-FTP1_ACTION_HORIZON = 32
+FTP1_ACTION_HORIZON = 30
 
 ###################################################################################
 
@@ -89,7 +89,7 @@ class FTP1ModelConfig(_model.BaseModelConfig):
 
     # Set the model specific defaults.
     action_dim: int = 32
-    action_horizon: int = 32
+    action_horizon: int = FTP1_ACTION_HORIZON
     max_token_len: int = None  # type: ignore
     # This config option is not used directly by the model, but it is read by the ModelTransformFactory.
     discrete_state_input: bool = None  # type: ignore
@@ -101,6 +101,13 @@ class FTP1ModelConfig(_model.BaseModelConfig):
 
     # - the hetegeneous tactile encoder & expert is added to the model.
     use_tactile_input: bool = True
+    # Fuse six 30 Hz tactile observations with causal temporal attention and
+    # expose only the current-frame tokens to the tactile expert.
+    tactile_temporal_fusion: bool = False
+    tactile_history_frames: int = 6
+    # Inject a categorical position in the fixed action chunk into action,
+    # state, and tactile features. It never truncates the action chunk.
+    use_action_index_condition: bool = False
     disable_history: bool = True
     tactile_input_config_file: str = None   # only for inference. When training, we generate it automatically from dataset.
     tactile_tokenizer_config: FTP1TactileTokenizerConfig = dataclasses.field(
@@ -123,6 +130,18 @@ class FTP1ModelConfig(_model.BaseModelConfig):
             object.__setattr__(self, "discrete_state_input", False)
         if self.state_input_mode not in ['adarms', 'vl_expert', 'action_expert', 'none']:
             raise ValueError(f"Invalid state input mode: {self.state_input_mode}, should be one of ['adarms', 'vl_expert', 'action_expert', 'none']")
+        if self.tactile_temporal_fusion and self.tactile_history_frames != 6:
+            raise ValueError("tactile_temporal_fusion requires tactile_history_frames=6")
+        if self.use_action_index_condition:
+            if self.action_horizon != 30:
+                raise ValueError("use_action_index_condition requires action_horizon=30")
+            if not self.use_tactile_input or self.state_input_mode == "none":
+                raise ValueError("use_action_index_condition requires both state and tactile branches")
+            if self.state_input_mode == "vl_expert":
+                raise ValueError(
+                    "use_action_index_condition is incompatible with state_input_mode='vl_expert': "
+                    "indexed replanning reuses the VLM cache while state must be refreshed"
+                )
 
     @property
     @override

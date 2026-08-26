@@ -16,8 +16,8 @@ def _dataset_without_io() -> DaimonLeRobotDataset:
         reserved_action_dim=15,
         action_joint_rep="relative",
     )
-    dataset.current_subframe = 1
-    dataset.realtime_upsample_factor = 3
+    dataset.tactile_history_frames = 6
+    dataset.daimon_video_backend = "episode_cache"
     return dataset
 
 
@@ -30,7 +30,7 @@ def test_state_and_action_use_only_joint_gripper_slots() -> None:
 
     state, state_mask = dataset._map_state_to_ftp1_layout(state_raw)  # noqa: SLF001
     action, action_mask = dataset._map_action_to_ftp1_layout(action_raw)  # noqa: SLF001
-    action_loss_weight = dataset._make_action_loss_weights(action_mask)  # noqa: SLF001
+    action_loss_weight = dataset._make_action_loss_weights(action_mask, 0)  # noqa: SLF001
 
     np.testing.assert_allclose(state[0, joint_indices], state_raw[:6])
     assert state[0, gripper_indices[0]] == state_raw[6]
@@ -42,6 +42,20 @@ def test_state_and_action_use_only_joint_gripper_slots() -> None:
     np.testing.assert_allclose(action_mask[0, inactive_force_indices], 0.0)
     np.testing.assert_allclose(action_loss_weight[0, [*joint_indices, *gripper_indices]], 1.0)
     np.testing.assert_allclose(action_loss_weight[0, inactive_force_indices], 0.0)
+
+
+def test_action_loss_weights_discount_only_steps_before_index() -> None:
+    dataset = _dataset_without_io()
+    _, action_mask = dataset._map_action_to_ftp1_layout(  # noqa: SLF001
+        np.zeros((4, len(DAIMON_ACTION_COLUMNS)), dtype=np.float32)
+    )
+
+    weights = dataset._make_action_loss_weights(action_mask, 2)  # noqa: SLF001
+
+    valid = action_mask > 0
+    np.testing.assert_allclose(weights[:2][valid[:2]], 0.5)
+    np.testing.assert_allclose(weights[2:][valid[2:]], 1.0)
+    np.testing.assert_allclose(weights[~valid], 0.0)
 
 
 def test_relative_representation_changes_all_joints_and_gripper() -> None:
@@ -81,65 +95,23 @@ def test_extract_uses_independent_state_and_action_column_windows() -> None:
     }
     np.testing.assert_allclose(
         dataset._extract_lerobot_values(row, "observation.state", DAIMON_STATE_COLUMNS),  # noqa: SLF001
-        state_rows[1],
+        state_rows[0],
     )
     np.testing.assert_allclose(
         dataset._extract_lerobot_values(row, "action", DAIMON_ACTION_COLUMNS),  # noqa: SLF001
-        action_rows[1][:7],
+        action_rows[0][:7],
     )
 
 
-def test_realtime_extract_preserves_all_three_action_subframes() -> None:
+def test_tactile_history_uses_only_subframe_zero_from_six_30hz_rows() -> None:
     dataset = _dataset_without_io()
-    action_rows = [[float(index + column / 10) for column in range(13)] for index in range(3)]
-    row = {
-        "action": np.asarray(action_rows).reshape(-1).tolist(),
-        "action_columns": list(DAIMON_PACKAGED_ACTION_COLUMNS) * 3,
-    }
-
-    window = dataset._extract_lerobot_value_window(row, "action", DAIMON_ACTION_COLUMNS)  # noqa: SLF001
-
-    assert window.shape == (3, 7)
-    np.testing.assert_allclose(window, np.asarray(action_rows)[:, :7])
-
-
-def test_realtime_target_masks_executed_prefix_without_shifting(monkeypatch) -> None:
-    dataset = _dataset_without_io()
-    dataset.action_horizon = 4
-    dataset.realtime_upsample_factor = 3
-    dataset.tactile_history_frames = 3
-    dataset.daimon_video_backend = "episode_cache"
-    monkeypatch.setattr(np.random, "randint", lambda start, stop: 2)
-
-    action_windows = np.zeros((5, 3, 7), dtype=np.float32)
-    action_windows[..., 6] = np.arange(15, dtype=np.float32).reshape(5, 3)
-    state_windows = np.zeros((5, 3, 7), dtype=np.float32)
-    frame_indices = [np.arange(index * 3, index * 3 + 3) for index in range(5)]
+    frames = np.arange(18, dtype=np.uint8).reshape(18, 1, 1, 1)
     episode = {
-        "robot_action_windows": action_windows,
-        "robot_joint_windows": state_windows,
-        "left_frame_indices": frame_indices,
-        "right_frame_indices": frame_indices,
-        "left_defm": np.zeros((15, 2, 2, 3), dtype=np.uint8),
-        "right_defm": np.zeros((15, 2, 2, 3), dtype=np.uint8),
+        "left_frame_indices": np.arange(0, 18, 3, dtype=np.int64),
+        "left_defm": frames,
     }
-    sample = {"state": dataset._map_state_to_ftp1_layout(np.zeros(7, dtype=np.float32))[0]}  # noqa: SLF001
-    info = SimpleNamespace(length_30hz=5, left_tactile_len=15, right_tactile_len=15)
 
-    dataset._add_realtime_gripper_fields(  # noqa: SLF001
-        sample,
-        episode=episode,
-        info=info,
-        frame_idx=0,
-        raw_state=np.zeros(7, dtype=np.float32),
-        left_tactile=episode["left_defm"][:3],
-        right_tactile=episode["right_defm"][:3],
-    )
+    history = dataset._read_tactile_history(episode, "left_defm", 5, len(frames))  # noqa: SLF001
 
-    assert sample["planner_target_actions"].shape == (12, 120)
-    assert sample["planner_execution_mask"].tolist() == [False] * 6 + [True] * 6
-    assert not sample["planner_target_mask"][:6].any()
-    np.testing.assert_allclose(
-        sample["planner_target_actions"][6:],
-        dataset._map_action_to_ftp1_layout(action_windows[:4].reshape(12, 7))[0][6:],  # noqa: SLF001
-    )
+    assert history.shape == (6, 1, 1, 1)
+    assert history[:, 0, 0, 0].tolist() == [0, 3, 6, 9, 12, 15]

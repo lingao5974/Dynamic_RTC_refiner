@@ -126,6 +126,9 @@ class Observation(Generic[ArrayT]):
     action_masks: at.Float[ArrayT, "*b Ta d"] | None = None
     # Optional per-element action loss multipliers. These do not change action validity.
     action_loss_weights: at.Float[ArrayT, "*b Ta d"] | None = None
+    # Current execution position inside the fixed action chunk. This is a categorical
+    # model condition and never removes action targets.
+    action_index: at.Int[ArrayT, "*b"] | None = None
 
     @classmethod
     def from_dict(cls, data: at.PyTree[ArrayT]) -> "Observation[ArrayT]":
@@ -155,6 +158,7 @@ class Observation(Generic[ArrayT]):
             domain_names=data.get("domain_name", None),
             action_masks=data.get("action_mask", None),
             action_loss_weights=data.get("action_loss_weight", None),
+            action_index=data.get("action_index", None),
             data_idx=data.get("data_idx", None),
         )
 
@@ -182,6 +186,8 @@ class Observation(Generic[ArrayT]):
             result["action_mask"] = result.pop("action_masks")
         if "action_loss_weights" in result and result["action_loss_weights"] is not None:
             result["action_loss_weight"] = result.pop("action_loss_weights")
+        if "action_index" in result and result["action_index"] is None:
+            result.pop("action_index")
         if "data_idx" in result and result["data_idx"] is not None:
             result["data_idx"] = result.pop("data_idx")
         return result

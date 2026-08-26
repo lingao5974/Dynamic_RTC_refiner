@@ -78,7 +78,7 @@ def test_server_action_response_accepts_only_the_expected_single_trajectory() ->
 
 
 def test_server_metadata_drives_contract_and_rejects_cli_mismatch() -> None:
-    metadata = {"action_joint_rep": "relative", "current_subframe": 0}
+    metadata = {"action_joint_rep": "relative"}
     assert (
         _resolve_server_contract_value(
             "action_joint_rep",
@@ -89,7 +89,6 @@ def test_server_metadata_drives_contract_and_rejects_cli_mismatch() -> None:
         )
         == "relative"
     )
-    assert _resolve_server_contract_value("current_subframe", None, {}, fallback=0, cast=int) == 0
     with pytest.raises(ValueError, match="contract mismatch"):
         _resolve_server_contract_value(
             "action_joint_rep",
@@ -120,10 +119,9 @@ def test_lerobot_prompt_uses_dataset_by_default_and_allows_override(tmp_path) ->
         "repo_id": "daimon",
         "assets_base_dir": tmp_path,
         "image_size": 224,
-        "tactile_history_frames": 9,
+        "tactile_history_frames": 6,
         "tactile_modality": "defm",
         "tactile_sensor_name": "daimon",
-        "current_subframe": 0,
         "single_arm_action_rep_dim": 48,
         "reserved_action_dim": 15,
         "action_joint_rep": "relative",

@@ -62,7 +62,6 @@ def _make_dataset_config(args: argparse.Namespace) -> SimpleNamespace:
         tactile_history_frames=args.tactile_history_frames,
         tactile_modality=args.tactile_modality,
         tactile_sensor_name=args.tactile_sensor_name,
-        current_subframe=args.current_subframe,
         max_episode_cache_size=args.max_episode_cache_size,
         daimon_video_backend=args.daimon_video_backend,
         lerobot_video_tolerance_s=args.lerobot_video_tolerance_s,
@@ -152,10 +151,9 @@ def main() -> None:
     parser.add_argument("--output-dir", type=pathlib.Path, default=pathlib.Path("force_head_eval"))
     parser.add_argument("--plot", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--image-size", type=int, default=224)
-    parser.add_argument("--tactile-history-frames", type=int, default=9)
+    parser.add_argument("--tactile-history-frames", type=int, default=6)
     parser.add_argument("--tactile-modality", default="defm")
     parser.add_argument("--tactile-sensor-name", default="daimon")
-    parser.add_argument("--current-subframe", type=int, default=0)
     parser.add_argument("--single-arm-action-rep-dim", type=int, default=48)
     parser.add_argument("--reserved-action-dim", type=int, default=15)
     parser.add_argument("--val-ratio", type=float, default=0.01)
@@ -172,8 +170,8 @@ def main() -> None:
 
     if args.batch_size < 1:
         raise ValueError("--batch-size must be positive")
-    if args.tactile_history_frames != 9:
-        raise ValueError("This Force Head evaluation expects --tactile-history-frames=9")
+    if args.tactile_history_frames != 6:
+        raise ValueError("Daimon indexed VTLA expects --tactile-history-frames=6")
     if args.episode_index is not None and args.indices:
         raise ValueError("--episode-index and --indices are mutually exclusive")
     if args.daimon_video_backend == "auto":

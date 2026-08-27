@@ -296,8 +296,9 @@ FREEZE_VLM=false
 
 已提供 `.vscode/launch.json`，包含：
 
-- `Daimon: compute norm stats`
+- `Daimon: compute debug norm stats`
 - `Daimon: train VLA debug 5 steps`
-- `Daimon: train VLA full`
 
-其中 debug 版本会使用较小 batch 和较少 step，适合断点调试 Dataset、tactile encoder 和 FTP1 forward。
+先运行归一化调试配置，再运行 5-step 训练配置。两者的 assets 和 checkpoint 都写入
+`/tmp/ftp1-vscode-debug`，不会覆盖正式训练产物。训练调试使用 `batch_size=1`、`num_workers=0`、
+5 个 step，适合断点调试 Dataset、tactile encoder、index condition 和 FTP1 forward。

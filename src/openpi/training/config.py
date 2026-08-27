@@ -853,8 +853,14 @@ class FTP1TrainConfig(TrainConfig):
         """
         direct_data_dir = self.data_dir or self.lerobot_data_dir
         has_direct_lerobot = bool(self.data_dirs or direct_data_dir)
+        # The global config registry is constructed before CLI overrides are
+        # applied, so repo_id is still tyro.MISSING on this first call. Do not
+        # leak that sentinel into the derived data config: Tyro would expose a
+        # duplicate required --data.repo-id even though the outer --repo-id is
+        # the source of truth. finalize_config() rebuilds this factory after
+        # parsing and propagates the real repo id.
         common_kwargs = dict(
-            repo_id=self.repo_id,
+            repo_id="fake" if self.repo_id is tyro.MISSING else self.repo_id,
             base_config=(
                 DaimonLeRobotDataConfig(
                     data_dir=direct_data_dir,

@@ -7,7 +7,27 @@ cd "${REPO_ROOT}"
 
 repo_id="daimon_joint_gripper_relative_no_force_v1"
 exp_name="${EXP_NAME:-daimon_ftp1_lerobot_relative_no_force_v1}"
-python_bin="${PYTHON_BIN:-python}"
+conda_root="${CONDA_ROOT:-/workspace/mnt/lingao/conda}"
+conda_env_path="${CONDA_ENV_PATH:-${conda_root}/envs/ftp_policy}"
+conda_init_script="${conda_root}/etc/profile.d/conda.sh"
+if [ ! -f "${conda_init_script}" ]; then
+  echo "Conda initialization script not found: ${conda_init_script}. Set CONDA_ROOT=/path/to/conda." >&2
+  exit 1
+fi
+if [ ! -x "${conda_env_path}/bin/python" ]; then
+  echo "Conda environment Python not found: ${conda_env_path}/bin/python. Set CONDA_ENV_PATH=/path/to/env." >&2
+  exit 1
+fi
+# shellcheck source=/dev/null
+source "${conda_init_script}"
+conda activate "${conda_env_path}"
+
+python_bin="${PYTHON_BIN:-${conda_env_path}/bin/python}"
+if [ ! -x "${python_bin}" ]; then
+  echo "Python executable is not available: ${python_bin}" >&2
+  exit 1
+fi
+echo "Using conda environment: ${conda_env_path} (${python_bin})"
 
 # 在这里直接写 LeRobot 数据集路径。
 # 必须和 compute_norm_stats_daimon.sh 中使用的数据集列表保持一致。

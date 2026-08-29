@@ -86,6 +86,10 @@ LEROBOT_DATA_DIRS=(
 checkpoint_base_dir="${CHECKPOINT_BASE_DIR:-/workspace/mnt/lingao/code/checkpoints/ftp}"
 assets_base_dir="${ASSETS_BASE_DIR:-/workspace/mnt/lingao/model_code/ftp1-policy/assets}"
 cuda_visible_devices="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
+nnodes="${NNODES:-1}"
+node_rank="${NODE_RANK:-0}"
+master_addr="${MASTER_ADDR:-}"
+master_port="${MASTER_PORT:-29500}"
 export OPENPI_DATA_HOME="${OPENPI_DATA_HOME:-/workspace/mnt/lingao/code/checkpoints/openpi}"
 export CUDA_VISIBLE_DEVICES="${cuda_visible_devices}"
 export JAX_PLATFORMS="${JAX_PLATFORMS:-cpu}"
@@ -174,14 +178,54 @@ if [ "${num_gpus}" -lt 1 ]; then
   exit 1
 fi
 
+case "${nnodes}" in
+  ''|*[!0-9]*)
+    echo "NNODES must be a positive integer, got: ${nnodes}" >&2
+    exit 1
+    ;;
+esac
+
+case "${node_rank}" in
+  ''|*[!0-9]*)
+    echo "NODE_RANK must be a non-negative integer, got: ${node_rank}" >&2
+    exit 1
+    ;;
+esac
+
+if [ "${nnodes}" -lt 1 ]; then
+  echo "NNODES must be >= 1, got: ${nnodes}" >&2
+  exit 1
+fi
+
+if [ "${node_rank}" -ge "${nnodes}" ]; then
+  echo "NODE_RANK=${node_rank} must be smaller than NNODES=${nnodes}." >&2
+  exit 1
+fi
+
+if [ "${nnodes}" -gt 1 ] && [ -z "${master_addr}" ]; then
+  echo "MASTER_ADDR must be set for multi-node training." >&2
+  exit 1
+fi
+
 if [ "${batch_size}" -lt 1 ]; then
   echo "BATCH_SIZE must be >= 1, got: ${batch_size}" >&2
   exit 1
 fi
 
-if [ "${num_gpus}" -gt 1 ] && [ $((batch_size % num_gpus)) -ne 0 ]; then
-  echo "BATCH_SIZE=${batch_size} must be divisible by NUM_GPUS=${num_gpus} for DDP." >&2
+world_size=$((nnodes * num_gpus))
+if [ "${world_size}" -gt 1 ] && [ $((batch_size % world_size)) -ne 0 ]; then
+  echo "BATCH_SIZE=${batch_size} must be divisible by world size ${world_size} (NNODES=${nnodes} * NUM_GPUS=${num_gpus}) for DDP." >&2
   exit 1
+fi
+
+if [ "${nnodes}" -gt 1 ] && [ "${ENABLE_NCCL_SETUP:-true}" = "true" ]; then
+  setup_nccl_script="${SETUP_NCCL_SCRIPT:-${REPO_ROOT}/scripts/setup_nccl.sh}"
+  if [ ! -f "${setup_nccl_script}" ]; then
+    echo "NCCL setup script not found: ${setup_nccl_script}" >&2
+    exit 1
+  fi
+  # shellcheck source=/dev/null
+  source "${setup_nccl_script}"
 fi
 
 if [ "${resume}" = "true" ] && [ "${overwrite}" = "true" ]; then
@@ -323,12 +367,22 @@ if [ -n "${lerobot_video_backend}" ]; then
 fi
 
 RUN_CMD=()
-if [ "${num_gpus}" -gt 1 ]; then
+if [ "${world_size}" -gt 1 ] && [ "${nnodes}" -eq 1 ]; then
   RUN_CMD=(
     "${python_bin}" -m torch.distributed.run
     --standalone \
     --nnodes=1 \
     --nproc_per_node="${num_gpus}" \
+    scripts/lerobot_train_ftp1_pytorch.py "${TRAIN_ARGS[@]}"
+  )
+elif [ "${world_size}" -gt 1 ]; then
+  RUN_CMD=(
+    "${python_bin}" -m torch.distributed.run
+    --nnodes="${nnodes}" \
+    --nproc_per_node="${num_gpus}" \
+    --node_rank="${node_rank}" \
+    --master_addr="${master_addr}" \
+    --master_port="${master_port}" \
     scripts/lerobot_train_ftp1_pytorch.py "${TRAIN_ARGS[@]}"
   )
 else
@@ -339,7 +393,12 @@ if [ "${enable_file_log}" = "true" ]; then
   log_dir="${LOG_DIR:-${checkpoint_base_dir}/ftp1/_logs/${exp_name}}"
   mkdir -p "${log_dir}"
   log_timestamp="$(date +%Y%m%d_%H%M%S)"
-  log_file="${LOG_FILE:-${log_dir}/train_${log_timestamp}.log}"
+  if [ "${nnodes}" -gt 1 ]; then
+    default_log_file="${log_dir}/train_${log_timestamp}_node${node_rank}.log"
+  else
+    default_log_file="${log_dir}/train_${log_timestamp}.log"
+  fi
+  log_file="${LOG_FILE:-${default_log_file}}"
   echo "Writing training log to: ${log_file}"
   echo "Command: ${RUN_CMD[*]}" | tee "${log_file}"
   "${RUN_CMD[@]}" 2>&1 | tee -a "${log_file}"

@@ -2,6 +2,100 @@
     "version": "0.2.0",
     "configurations": [
         {
+            "name": "Daimon: debug image prefix tokens and masks",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/scripts/debug_ftp1_embed_prefix.py",
+            "args": [
+                "--device=cpu",
+                "--batch-size=2",
+                "--input-height=180",
+                "--input-width=240",
+                "--image-size=224",
+                "--patch-size=14",
+                "--hidden-dim=64",
+                "--prompt-length=6"
+            ],
+            "python": "/home/iflytek/anaconda3/envs/ftp/bin/python",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": false,
+            "env": {
+                "PYTHONPATH": "${workspaceFolder}/src:${workspaceFolder}/packages/openpi-client/src:${env:PYTHONPATH}",
+                "PYTHONUNBUFFERED": "1",
+                "JAX_PLATFORMS": "cpu"
+            }
+        },
+        {
+            "name": "Daimon: learn gradient checkpointing",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/scripts/learn_gradient_checkpointing.py",
+            "args": [
+                "--device=cpu",
+                "--batch-size=32",
+                "--width=256",
+                "--hidden-width=1024",
+                "--depth=4"
+            ],
+            "python": "/home/iflytek/anaconda3/envs/ftp/bin/python",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": false,
+            "env": {
+                "PYTHONPATH": "${workspaceFolder}/src:${workspaceFolder}/packages/openpi-client/src:${env:PYTHONPATH}",
+                "PYTHONUNBUFFERED": "1"
+            }
+        },
+        {
+            "name": "Daimon: learn pi-MEM step by step",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/scripts/learn_pi_mem_step_by_step.py",
+            "args": [
+                "--history=6",
+                "--areas=2",
+                "--patches=5",
+                "--width=8",
+                "--num-heads=2",
+                "--token-dim=4"
+            ],
+            "python": "/home/iflytek/anaconda3/envs/ftp/bin/python",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": false,
+            "env": {
+                "PYTHONPATH": "${workspaceFolder}/src:${workspaceFolder}/packages/openpi-client/src:${env:PYTHONPATH}",
+                "PYTHONUNBUFFERED": "1"
+            }
+        },
+        {
+            "name": "Daimon: debug indexed data sampling",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${workspaceFolder}/scripts/debug_daimon_indexed_sampling.py",
+            "args": [
+                "--data-dir=/home/iflytek/work/tactile_lerobot/lerobot_dataset",
+                "--sample-index=100",
+                "--action-indices=0,5,10,29",
+                "--random-draws=8",
+                "--image-size=224",
+                "--video-backend=lerobot",
+                "--lerobot-video-backend=pyav",
+                "--check-contract"
+            ],
+            "python": "/home/iflytek/anaconda3/envs/ftp/bin/python",
+            "cwd": "${workspaceFolder}",
+            "console": "integratedTerminal",
+            "justMyCode": false,
+            "env": {
+                "PYTHONPATH": "${workspaceFolder}/src:${workspaceFolder}/packages/openpi-client/src:${env:PYTHONPATH}",
+                "PYTHONUNBUFFERED": "1",
+                "JAX_PLATFORMS": "cpu",
+                "XLA_PYTHON_CLIENT_PREALLOCATE": "false"
+            }
+        },
+        {
             "name": "Daimon: compute debug norm stats",
             "type": "debugpy",
             "request": "launch",

@@ -1257,14 +1257,6 @@ def train_loop(config: _config.TrainConfig):
                 # Update progress bar
                 if pbar is not None:
                     pbar.update(1)
-                    pbar.set_postfix(
-                        {
-                            "loss": f"{loss_value:.4f}",
-                            "lr": f"{optim.param_groups[0]['lr']:.2e}",
-                            "step": global_step,
-                            "epoch": f"{global_step / steps_per_epoch:.3f}",
-                        }
-                    )
 
     if profiler is not None and profiler_dir is not None and ((not profiler_rank0_only) or rank == 0):
         report_path = os.path.join(profiler_dir, f"report_rank{rank}.txt")

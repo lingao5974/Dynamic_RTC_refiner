@@ -416,7 +416,7 @@ class FTP1Pytorch(nn.Module):
                 self._image_tokens_per_image = num_img_embs
 
             embs.append(img_emb)
-            pad_masks.append(img_mask[:, None].expand(bsize, num_img_embs))  # (B, ) --> (B, 14x14)
+            pad_masks.append(img_mask[:, None].expand(bsize, num_img_embs))  # (B, ) --> (B, 16x16)
 
             # Create attention masks so that image tokens attend to each other
             att_masks += [0] * num_img_embs

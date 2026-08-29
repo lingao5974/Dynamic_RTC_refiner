@@ -219,7 +219,7 @@ if [ "${world_size}" -gt 1 ] && [ $((batch_size % world_size)) -ne 0 ]; then
 fi
 
 if [ "${nnodes}" -gt 1 ] && [ "${ENABLE_NCCL_SETUP:-true}" = "true" ]; then
-  setup_nccl_script="${SETUP_NCCL_SCRIPT:-${REPO_ROOT}/scripts/setup_nccl.sh}"
+  setup_nccl_script="${SETUP_NCCL_SCRIPT:-${SCRIPT_DIR}/setup_nccl.sh}"
   if [ ! -f "${setup_nccl_script}" ]; then
     echo "NCCL setup script not found: ${setup_nccl_script}" >&2
     exit 1

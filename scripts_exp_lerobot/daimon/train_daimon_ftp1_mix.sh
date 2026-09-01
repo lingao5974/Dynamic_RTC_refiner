@@ -90,6 +90,7 @@ nnodes="${NNODES:-1}"
 node_rank="${NODE_RANK:-0}"
 master_addr="${MASTER_ADDR:-}"
 master_port="${MASTER_PORT:-29500}"
+rdzv_timeout="${RDZV_TIMEOUT:-3600}"
 export OPENPI_DATA_HOME="${OPENPI_DATA_HOME:-/workspace/mnt/lingao/code/checkpoints/openpi}"
 export CUDA_VISIBLE_DEVICES="${cuda_visible_devices}"
 export JAX_PLATFORMS="${JAX_PLATFORMS:-cpu}"
@@ -192,6 +193,18 @@ case "${node_rank}" in
     ;;
 esac
 
+case "${rdzv_timeout}" in
+  ''|*[!0-9]*)
+    echo "RDZV_TIMEOUT must be a positive integer, got: ${rdzv_timeout}" >&2
+    exit 1
+    ;;
+esac
+
+if [ "${rdzv_timeout}" -lt 1 ]; then
+  echo "RDZV_TIMEOUT must be >= 1, got: ${rdzv_timeout}" >&2
+  exit 1
+fi
+
 if [ "${nnodes}" -lt 1 ]; then
   echo "NNODES must be >= 1, got: ${nnodes}" >&2
   exit 1
@@ -259,7 +272,9 @@ else
 fi
 
 checkpoint_dir="${checkpoint_base_dir}/ftp1/${exp_name}"
-if [ -d "${checkpoint_dir}" ] && [ "${resume}" != "true" ] && [ "${overwrite}" != "true" ]; then
+# Only rank 0 owns the fresh-run directory guard. A worker may reach this check
+# after rank 0 has already created the shared checkpoint directory.
+if [ "${node_rank}" -eq 0 ] && [ -d "${checkpoint_dir}" ] && [ "${resume}" != "true" ] && [ "${overwrite}" != "true" ]; then
   echo "Checkpoint directory already exists: ${checkpoint_dir}" >&2
   echo "Set RESUME=true to continue it, OVERWRITE=true to replace it, or EXP_NAME=<new_name> for a new run." >&2
   exit 1
@@ -383,10 +398,18 @@ elif [ "${world_size}" -gt 1 ]; then
     --node_rank="${node_rank}" \
     --master_addr="${master_addr}" \
     --master_port="${master_port}" \
+    --rdzv-conf="timeout=${rdzv_timeout}" \
     scripts/lerobot_train_ftp1_pytorch.py "${TRAIN_ARGS[@]}"
   )
 else
   RUN_CMD=("${python_bin}" scripts/lerobot_train_ftp1_pytorch.py "${TRAIN_ARGS[@]}")
+fi
+
+if [ "${DRY_RUN:-false}" = "true" ]; then
+  printf 'Dry-run command:'
+  printf ' %q' "${RUN_CMD[@]}"
+  printf '\n'
+  exit 0
 fi
 
 if [ "${enable_file_log}" = "true" ]; then

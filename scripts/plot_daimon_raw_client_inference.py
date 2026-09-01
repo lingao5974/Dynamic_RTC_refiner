@@ -317,8 +317,11 @@ def _infer_indexed_chunk(
     nominal_action_horizon: int,
     output_action_horizon: int,
     action_dim: int,
+    replan_interval: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Replay one cached VLM plan and take the current step from each full 30-frame prediction."""
+    """Replay one cached VLM plan and keep one segment from each indexed inference."""
+    if replan_interval <= 0:
+        raise ValueError(f"replan_interval must be positive, got {replan_interval}")
     valid_coarse_steps = min(nominal_action_horizon, num_30hz_frames - frame_index_30hz)
     if valid_coarse_steps <= 0:
         raise ValueError(f"No indexed action remains at frame30={frame_index_30hz}")
@@ -326,7 +329,7 @@ def _infer_indexed_chunk(
     stitched_actions = np.full((output_action_horizon, action_dim), np.nan, dtype=np.float32)
     plan_id = None
     chunk_start_raw = None
-    for action_index in range(valid_coarse_steps):
+    for action_index in range(0, valid_coarse_steps, replan_interval):
         obs, current_raw, _ = build_observation(frame_index_30hz + action_index)
         request = dict(obs)
         request["new_chunk"] = action_index == 0
@@ -354,7 +357,8 @@ def _infer_indexed_chunk(
             expected_action_horizon=output_action_horizon,
             expected_action_dim=action_dim,
         )
-        stitched_actions[action_index] = actions[action_index]
+        segment_end = min(action_index + replan_interval, valid_coarse_steps, output_action_horizon)
+        stitched_actions[action_index:segment_end] = actions[action_index:segment_end]
 
     if chunk_start_raw is None:
         raise RuntimeError("Indexed rollout did not produce a chunk-start state")
@@ -991,6 +995,15 @@ def main() -> None:
         help="Override reserved layout. Default: infer from server action_dim.",
     )
     parser.add_argument("--action_horizon", type=int, default=30)
+    parser.add_argument(
+        "--indexed_replan_interval",
+        type=int,
+        default=1,
+        help=(
+            "Frames kept from each indexed inference before replanning. "
+            "Use 10 to infer at action_index 0, 10, and 20 and keep ten actions from each call."
+        ),
+    )
     parser.add_argument("--val_ratio", type=float, default=0.01)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -1040,6 +1053,13 @@ def main() -> None:
         server_metadata,
         fallback_nominal_horizon=args.action_horizon,
     )
+    if not 1 <= args.indexed_replan_interval <= action_horizon:
+        raise ValueError(
+            f"--indexed_replan_interval must be in [1, {action_horizon}], "
+            f"got {args.indexed_replan_interval}"
+        )
+    if args.indexed_replan_interval != 1 and policy_mode != "realtime":
+        raise ValueError("--indexed_replan_interval only applies to the indexed realtime policy server")
     action_dim = int(server_metadata.get("action_dim") or server_metadata.get("state_dim") or 0)
     if action_dim <= 0:
         if args.single_arm_action_rep_dim is None or args.reserved_action_dim is None:
@@ -1140,6 +1160,7 @@ def main() -> None:
                     nominal_action_horizon=action_horizon,
                     output_action_horizon=output_action_horizon,
                     action_dim=action_dim,
+                    replan_interval=args.indexed_replan_interval,
                 )
             else:
                 obs, current_raw, raw_future = _build_lerobot_daimon_observation(
@@ -1210,6 +1231,7 @@ def main() -> None:
                         nominal_action_horizon=action_horizon,
                         output_action_horizon=output_action_horizon,
                         action_dim=action_dim,
+                        replan_interval=args.indexed_replan_interval,
                     )
                 else:
                     obs, current_raw, _ = _build_lerobot_daimon_observation(
@@ -1302,6 +1324,7 @@ def main() -> None:
                     nominal_action_horizon=action_horizon,
                     output_action_horizon=output_action_horizon,
                     action_dim=action_dim,
+                    replan_interval=args.indexed_replan_interval,
                 )
             else:
                 obs, current_raw, raw_future = _build_raw_daimon_observation(
@@ -1398,6 +1421,7 @@ def main() -> None:
                         nominal_action_horizon=action_horizon,
                         output_action_horizon=output_action_horizon,
                         action_dim=action_dim,
+                        replan_interval=args.indexed_replan_interval,
                     )
                 else:
                     obs, current_raw, _ = _build_raw_daimon_observation(

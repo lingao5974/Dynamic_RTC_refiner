@@ -1,0 +1,53 @@
+---
+name: daimon-realtime-gripper
+description: Maintain Daimon's standalone 90 Hz realtime gripper refiner, including action_index conditioning, independent tactile pi-MEM, focused sampling, loss, checkpoints, and serving.
+---
+
+# Daimon Realtime Gripper
+
+Preserve the two-stage contract: frozen VTLA produces one complete 30-step nominal chunk, then the standalone realtime planner predicts normalized gripper-position corrections on a fixed 90-step timeline. VTLA keeps its full configured flow-matching denoising loop; continuation requests reuse the cached nominal plan and VLM K/V and do not rerun VTLA. A continuation request therefore contains only the current state, the newest tactile history, `action_index`, and the active `plan_id`; RGB, prompt, and action mask are chunk-start inputs only.
+
+`action_index` is a 30 Hz categorical position in `[0, 30)`. Each value covers three 90 Hz output substeps. Encode its 30-way one-hot value with three independent FC layers (`state_index_fc`, `action_index_fc`, and `tactile_index_fc`) and add them only to their matching feature branches. Do not replace these with one shared projection or reinterpret the input as a 90-way index.
+
+The realtime tactile encoder is owned and trained by `FTP1RealtimePlanner`; it must not call the frozen VTLA tactile encoder. Pack function areas 0 and 1 as left/right views, retain only the latest three normalized 90 Hz images, encode spatial patches, apply causal temporal attention between corresponding patches after every second spatial block, and expose only current-frame CLS tokens. Zero-initialize temporal-attention output projections so the new encoder begins as a per-frame spatial encoder while still learning temporal residuals. VTLA training/data still carries nine tactile frames; only the realtime encoder crops that normalized history to the latest three.
+
+Use `MSE + small_error_l1_weight * L1` for the gripper correction. The L1 term is intentional: at small residuals its gradient does not collapse with the error magnitude. Keep the fixed 90-step coordinates, but supervise only the pending suffix beginning at `action_index * 3`; already-executed positions and episode-end padding have weight `0`, while pending real positions have weight `1`. Divide by the number of valid suffix elements, including in DDP. Log normalized MAE using the same suffix mask. Configure the L1 coefficient with `SMALL_ERROR_L1_WEIGHT` in `train_daimon_realtime_gripper.sh`.
+
+Realtime training uses two-stage focused sampling over a per-episode score matrix `(T, 30)`. For base frame `i` and restart index `k`:
+
+- `k=0` uses `state_window[i, current_subframe]` as the observed gripper state. The supported realtime launcher uses `current_subframe=0`, the first of the three 90 Hz subframes.
+- `k>0` uses `state_window[i+k-1, -1]`, the last state subframe of the coarse action just completed.
+- The motion signal always comes from `action_window[i+k]`, the coarse action about to be predicted. It is the maximum absolute adjacent 90 Hz gripper-target change in that window; the first subframe is compared with the previous window's last subframe.
+- A matrix cell is invalid when `i+k` crosses the episode end. Invalid cells have score zero and are never sampled.
+- A valid cell has score `1 + grasp_weight * is_closed + gripper_change_weight * is_changing`.
+
+Closed-state and positive-motion thresholds come from dataset quantiles rather than hard-coded actuator values. Daimon currently treats lower gripper position as more closed; use `GRIPPER_CLOSED_DIRECTION=high` only for datasets with the opposite convention. The base-frame sampler uses the maximum valid score in each row. After a base frame is selected, `__getitem__` samples `action_index` in that row proportionally to its valid cell scores. This sampling bias changes which examples are seen; it does not change the binary pending-suffix loss mask. Keep the distributed weighted sampler deterministic by seed and epoch and give each rank a disjoint slice of the shared multinomial draw.
+
+The returned dataset fields have distinct meanings:
+
+- `planner_target_mask`: the real pending 90 Hz suffix; executed prefix and episode-end padding are false.
+- `planner_execution_mask`: the real temporal suffix beginning at `action_index * 3`; it is the temporal support of the training target, while `planner_target_mask` additionally carries per-action-dimension validity.
+- `planner_nominal_valid_mask`: the real 30 Hz nominal prefix before episode-end padding.
+- `planner_action_index`: a sampled 30 Hz restart in `[0, 30)`.
+
+Architecture v4 checkpoints contain the three index FCs, independent tactile encoder, and small-error L1 configuration. Reject v3 and older realtime checkpoints instead of partially loading them; retrain only the realtime module while reusing the existing VTLA checkpoint. Training and serving must use the same VTLA denoising-step count recorded in `planner_config.json` (default 10).
+
+Keep this standalone master contract separate from the old `vtla_realtime` indexed-VTLA branch. The old branch's `readme.txt`, full-timeline supervision, `0.5/1.0` prefix/suffix loss weights, `timeline_valid_mask`, architecture v5 draft, and second-subframe overrides are not requirements for this module. Do not copy Conda or data-path overrides between branches; preserve the current launcher's overridable defaults unless the user explicitly requests an environment change. When comparing branches, restore the whole suffix contract together: mask executed query keys and nominal memory, zero executed outputs, exclude the prefix from targets, and use the same binary suffix mask for loss, DDP reduction, and MAE.
+
+The supported mixed-data VTLA/norm launchers and the realtime launcher explicitly use `current_subframe=0`. The realtime Python entry checks that value against the frozen VTLA `train_config.json`; when the CLI value is omitted, it inherits the checkpoint value instead. Shell launchers use `${PYTHON_BIN:-python}`, so set `PYTHON_BIN=/path/to/python` when a specific environment is required.
+
+Use these files together when changing the contract:
+
+- `src/openpi/models_pytorch/ftp1_realtime_gripper_planner.py`
+- `src/openpi/policies/ftp1_realtime_gripper_inference_wrapper.py`
+- `src/openpi/dataset_lerobot_daimon.py`
+- `scripts/train_ftp1_realtime_gripper.py`
+- `scripts/serve_ftp1_daimon_realtime_gripper.py`
+- `scripts_exp_lerobot/daimon/train_daimon_realtime_gripper.sh`
+- `scripts_exp_lerobot/daimon/serve_daimon_realtime_gripper.sh`
+
+Run the focused unit tests in `ftp1_realtime_gripper_planner_test.py`, `dataset_lerobot_daimon_test.py`, `ftp1_realtime_gripper_inference_wrapper_test.py`, and `serve_ftp1_daimon_realtime_gripper_test.py`. For a real-data smoke check, verify packed tactile shape `(B, 3, 2, 3, 224, 224)`, index 29 producing exactly three supervised/executable 90 Hz positions, zero executed-prefix output, finite correction/gradient values, and non-uniform `(T, 30)` sampling statistics.
+
+For breakpoint-level debugging on a 12 GB GPU, use `scripts/debug_ftp1_realtime_gripper_train.py`. It replaces the frozen VLA and dataset with fixed synthetic nominal actions, K/V, state, tactile images, and a small correction target, but calls the real planner forward, nominal upsampling, suffix mask, and MSE+L1 loss. Its defaults use batch 1, AMP, a 128-wide two-layer planner, and a 64-wide two-layer tactile encoder while preserving the production 30/90-step and 224-image contracts. Use a smaller `--image-size` only for CPU smoke tests; do not treat its synthetic convergence as model-quality validation.
+
+If VSCode reports `ModuleNotFoundError: No module named 'torch'`, the launch target is using the system Python rather than the project Conda environment. Set the launch configuration's `python` field to the environment's absolute Python executable (locally `/home/iflytek/anaconda3/envs/ftp/bin/python`; on another machine use that machine's actual environment path), then restart the debug session.

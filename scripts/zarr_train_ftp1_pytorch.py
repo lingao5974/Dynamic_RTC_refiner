@@ -1100,13 +1100,9 @@ def train_loop(config: _config.TrainConfig):
                 profiler_dir,
             )
 
-    # Training loop - iterate until we reach num_train_steps
-    pbar = (
-        tqdm.tqdm(total=config.num_train_steps, initial=global_step, desc="Training", disable=not is_main)
-        if is_main
-        else None
-    )
-
+    # Training progress is reported only by the persistent log_interval aggregation below.
+    # Avoid a per-batch tqdm display because it duplicates those statistics and produces
+    # noisy "Training" lines when stdout is redirected through tee on cluster jobs.
     with (profiler if profiler is not None else contextlib.nullcontext()) as prof:
         while global_step < config.num_train_steps:
             starting_epoch, starting_step_in_epoch, _ = _get_epoch_progress(global_step, steps_per_epoch)
@@ -1490,10 +1486,6 @@ def train_loop(config: _config.TrainConfig):
                 if prof is not None:
                     prof.step()
 
-                # Update progress bar
-                if pbar is not None:
-                    pbar.update(1)
-
     if profiler is not None and profiler_dir is not None and ((not profiler_rank0_only) or rank == 0):
         report_path = os.path.join(profiler_dir, f"report_rank{rank}.txt")
         try:
@@ -1524,10 +1516,6 @@ def train_loop(config: _config.TrainConfig):
         else:
             if is_main:
                 logging.info("Exported deferred profiler trace to: %s", profiler_dir)
-
-    # Close progress bar
-    if pbar is not None:
-        pbar.close()
 
     # Finish wandb run
     if is_main and config.wandb_enabled:

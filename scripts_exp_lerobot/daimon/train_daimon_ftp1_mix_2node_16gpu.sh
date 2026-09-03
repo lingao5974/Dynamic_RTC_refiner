@@ -123,7 +123,8 @@ enable_file_log="${ENABLE_FILE_LOG:-true}"
 allow_random_init="${ALLOW_RANDOM_INIT:-false}"
 # Initialization must be explicit. Old Daimon checkpoints can have incompatible
 # indexed action/state semantics even when tensor shapes still happen to match.
-pytorch_weight_path="${PYTORCH_WEIGHT_PATH:-}"
+default_pytorch_weight_path="/workspace/mnt/lingao/code/checkpoints/ftp_0831/ftp1/daimon_ftp1_lerobot_relative_no_force_v2/120000"
+pytorch_weight_path="${PYTORCH_WEIGHT_PATH-${default_pytorch_weight_path}}"
 
 trim_spaces() {
   local value="$1"

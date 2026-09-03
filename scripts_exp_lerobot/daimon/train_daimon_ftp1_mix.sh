@@ -36,20 +36,6 @@ LEROBOT_DATA_DIRS=(
     "/workspace/mnt/lingao/sl_tactile_lerobot/0707_garbage_bag"
     "/workspace/mnt/lingao/sl_tactile_lerobot/0708_garbage_bag"
     "/workspace/mnt/lingao/sl_tactile_lerobot/0711_garbage_bag"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0604_grape"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0713_grape"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0716_grape"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0718_grape"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0719_grape"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0720_cherry_tomato"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0722_cherry_tomato"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0723_cherry_tomato"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0725_cherry_tomato"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0727_senbei"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0729_senbei"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0730_senbei"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0801_senbei_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0801_senbei_2"
     "/workspace/mnt/lingao/sl_tactile_lerobot/0728_bag"
     "/workspace/mnt/lingao/sl_tactile_lerobot/0730_bag"
     "/workspace/mnt/lingao/sl_tactile_lerobot/0731_bag_1"
@@ -62,25 +48,6 @@ LEROBOT_DATA_DIRS=(
     "/workspace/mnt/lingao/sl_tactile_lerobot/0819_chips_tang_2"
     "/workspace/mnt/lingao/sl_tactile_lerobot/0820_chips_tang_1"
     "/workspace/mnt/lingao/sl_tactile_lerobot/0820_chips_tang_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0810_disposable_cup_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0810_disposable_cup_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0811_disposable_cup_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0811_disposable_cup_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0812_disposable_cup"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0820_disposable_cup_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0820_disposable_cup_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0812_egg_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0812_egg_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0813_egg_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0813_egg_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0814_egg"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0814_egg_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0815_fries"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0816_fries"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0817_fries_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0817_fries_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0818_fries_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0818_fries_2"
 )
 
 checkpoint_base_dir="${CHECKPOINT_BASE_DIR:-/workspace/mnt/lingao/code/checkpoints/ftp}"
@@ -119,14 +86,18 @@ resume="${RESUME:-false}"
 overwrite="${OVERWRITE:-false}"
 freeze_vlm="${FREEZE_VLM:-false}"
 enable_file_log="${ENABLE_FILE_LOG:-true}"
-default_pytorch_weight_path="/workspace/mnt/lingao/code/checkpoints/ftp_realtime_base/ftp1/daimon_ftp1_lerobot_relative_no_force_v1/40000"
+default_pytorch_weight_path="/workspace/mnt/lingao/code/checkpoints/ftp_0831/ftp1/daimon_ftp1_lerobot_relative_no_force_v2/120000"
 if [ "${resume}" = "true" ] && [ -z "${PYTORCH_WEIGHT_PATH+x}" ]; then
   # Resume restores this experiment's model/optimizer/global_step. Do not also
   # inject the default initialization checkpoint.
   pytorch_weight_path=""
 else
   # The "-" form preserves an explicitly empty PYTORCH_WEIGHT_PATH.
-  pytorch_weight_path="${PYTORCH_WEIGHT_PATH-${default_pytorch_weight_path}}"
+  if [ "${PYTORCH_WEIGHT_PATH+x}" ]; then
+    pytorch_weight_path="${PYTORCH_WEIGHT_PATH}"
+  else
+    pytorch_weight_path="${default_pytorch_weight_path}"
+  fi
 fi
 
 trim_spaces() {

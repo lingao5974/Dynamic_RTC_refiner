@@ -352,6 +352,10 @@ class FTP1InferenceWrapper:
             num_inference_steps: Number of denoising steps for inference (default: 10).
             skip_normalization: If True, skip input/output normalization (default: False).
         """
+        if isinstance(num_inference_steps, bool) or not isinstance(num_inference_steps, int) or num_inference_steps < 1:
+            raise ValueError(
+                f"num_inference_steps must be a positive integer, got {num_inference_steps!r}"
+            )
         self.checkpoint_dir = pathlib.Path(checkpoint_dir)
         self.domain_name = domain_name
         self.tactile_input_config_file = tactile_input_config_file
@@ -723,6 +727,25 @@ class FTP1InferenceWrapper:
             data = apply_norm_stats(data, self.shared_norm_stats, unnormalize=False, use_keys=["actions"])
         return data["actions"]
 
+    def normalize_action_for_rtc(self, action: np.ndarray) -> np.ndarray:
+        """Recover model-space actions as the exact inverse of output denormalization."""
+        data = {"actions": np.asarray(action, dtype=np.float32).copy()}
+        if self.domain_norm_stats is not None:
+            data = apply_norm_stats(
+                data,
+                self.domain_norm_stats,
+                use_keys=["actions"],
+                exact_inverse_of_unnormalize=True,
+            )
+        if self.shared_norm_stats is not None:
+            data = apply_norm_stats(
+                data,
+                self.shared_norm_stats,
+                use_keys=["actions"],
+                exact_inverse_of_unnormalize=True,
+            )
+        return data["actions"]
+
     def is_feature_normalized(self, key: str, feature_index: int | None = None) -> bool:
         """Return whether a loaded normalization layer covers a feature."""
         for stats in (self.domain_norm_stats, self.shared_norm_stats):
@@ -812,6 +835,7 @@ class FTP1InferenceWrapper:
         tactile_sensors: dict[str, str] | None = None,
         action_mask: np.ndarray | None = None,
         action_index: int = 0,
+        chunk_start_state: np.ndarray | None = None,
     ) -> Observation:
         """Build an Observation object for model inference.
 
@@ -819,6 +843,8 @@ class FTP1InferenceWrapper:
             images: Dictionary of image arrays {key: (H, W, 3)}, raw (uint8) or normalized.
             state: State array of shape ``(T, model_config.action_dim)``.
             prompt: Language instruction string.
+            chunk_start_state: State captured at ``action_index=0``. Indexed
+                FTP1 uses it as a separate DiT/action-expert state token.
             tactiles: Optional dictionary of tactile arrays.
             tactile_function_areas: Optional dictionary mapping tactile keys to function area indices.
             tactile_sensors: Optional dictionary mapping tactile keys to sensor names.
@@ -837,6 +863,9 @@ class FTP1InferenceWrapper:
             tactile_function_areas = None
             tactile_sensors = None
 
+        if bool(getattr(self.model.config, "use_action_index_condition", False)) and chunk_start_state is None:
+            raise ValueError("chunk_start_state is required when use_action_index_condition=True")
+
         if self.skip_normalization:
             # Skip normalization - use inputs directly
             # Images still need to be converted to float [-1, 1] for model compatibility
@@ -849,6 +878,9 @@ class FTP1InferenceWrapper:
                     img = img.astype(np.float32)
                 images_norm[key] = img
             state_norm = np.asarray(state, dtype=np.float32).copy()
+            chunk_start_state_norm = (
+                np.asarray(chunk_start_state, dtype=np.float32).copy() if chunk_start_state is not None else None
+            )
             tactiles_norm = {k: v.copy() for k, v in tactiles.items()} if tactiles is not None else None
         else:
             # Normalize images
@@ -860,6 +892,9 @@ class FTP1InferenceWrapper:
                 tactiles,
                 tactile_function_areas=tactile_function_areas,
                 tactile_sensors=tactile_sensors,
+            )
+            chunk_start_state_norm = (
+                self.normalize_inputs(chunk_start_state)[0] if chunk_start_state is not None else None
             )
         tokens, mask = self._tokenize_prompt(prompt)
 
@@ -879,6 +914,26 @@ class FTP1InferenceWrapper:
         if state_norm.ndim == 2:
             state_norm = state_norm[np.newaxis, ...]  # Add batch dim
         state_tensor = torch.from_numpy(state_norm).to(dtype=torch.float32, device=self.device)
+
+        chunk_start_state_tensor = None
+        chunk_start_state_mask_tensor = None
+        if chunk_start_state_norm is not None:
+            if chunk_start_state_norm.ndim == 2:
+                chunk_start_state_norm = chunk_start_state_norm[np.newaxis, ...]
+            if chunk_start_state_norm.shape != state_norm.shape:
+                raise ValueError(
+                    "chunk_start_state shape must match state shape: "
+                    f"got {chunk_start_state_norm.shape}, expected {state_norm.shape}"
+                )
+            chunk_start_state_tensor = torch.from_numpy(chunk_start_state_norm).to(
+                dtype=torch.float32,
+                device=self.device,
+            )
+            chunk_start_state_mask_tensor = torch.ones(
+                chunk_start_state_tensor.shape[:-1],
+                dtype=torch.bool,
+                device=self.device,
+            )
 
         # Prepare tokens with batch dimension
         tokens_tensor = torch.from_numpy(tokens[np.newaxis, ...]).to(dtype=torch.long, device=self.device)
@@ -942,6 +997,15 @@ class FTP1InferenceWrapper:
         action_index = int(action_index)
         if not 0 <= action_index < self.model.config.action_horizon:
             raise ValueError(f"action_index must be in [0, {self.model.config.action_horizon}), got {action_index}")
+        if bool(getattr(self.model.config, "use_action_index_condition", False)):
+            if action_masks_tensor is None:
+                action_masks_tensor = torch.ones(
+                    batch_size,
+                    self.model.config.action_horizon,
+                    self.model.action_dim,
+                    dtype=torch.float32,
+                    device=self.device,
+                )
         action_index_tensor = torch.tensor([action_index], dtype=torch.long, device=self.device)
 
         # Create Observation object
@@ -949,6 +1013,8 @@ class FTP1InferenceWrapper:
             images=images_batch,
             image_masks=image_masks_batch,
             state=state_tensor,
+            chunk_start_state=chunk_start_state_tensor,
+            chunk_start_state_masks=chunk_start_state_mask_tensor,
             tokenized_prompt=tokens_tensor,
             tokenized_prompt_mask=mask_tensor,
             token_ar_mask=None,
@@ -975,6 +1041,9 @@ class FTP1InferenceWrapper:
         tactile_sensors: dict[str, str] | None = None,
         action_mask: np.ndarray | None = None,
         action_index: int = 0,
+        chunk_start_state: np.ndarray | None = None,
+        rtc_prefix_actions: np.ndarray | None = None,
+        rtc_frozen_future_steps: int = 2,
         vlm_cache: Any | None = None,
         return_vlm_cache: bool = False,
     ) -> np.ndarray | tuple[np.ndarray, Any]:
@@ -999,6 +1068,18 @@ class FTP1InferenceWrapper:
                 - Shape: (T, get_state_dim()), typically T=1.
                 - dtype: float32, RAW SCALE (will be normalized internally)
                 - Example: joint positions, end-effector poses
+
+            chunk_start_state: np.ndarray | None
+                State captured at the start of the active 30-frame chunk. It is
+                normalized like ``state`` and encoded only on the DiT side.
+
+            rtc_prefix_actions: np.ndarray | None
+                Previous action chunk re-anchored to the current relative-state
+                reference. When present, RTC keeps the committed prefix exact.
+
+            rtc_frozen_future_steps: int
+                Number of actions starting at ``action_index`` that RTC keeps
+                unchanged while the new chunk is generated.
 
             prompt: str
                 Natural language task instruction.
@@ -1071,6 +1152,7 @@ class FTP1InferenceWrapper:
             images=images,
             state=state,
             prompt=prompt,
+            chunk_start_state=chunk_start_state,
             tactiles=tactiles,
             tactile_function_areas=tactile_function_areas,
             tactile_sensors=tactile_sensors,
@@ -1078,6 +1160,32 @@ class FTP1InferenceWrapper:
             action_index=action_index,
         )
         timings['build_observation'] = time_module.perf_counter() - t0
+        if (
+            bool(getattr(self.model.config, "use_action_index_condition", False))
+            and action_index > 0
+            and rtc_prefix_actions is None
+        ):
+            raise ValueError("Indexed continuation requires rtc_prefix_actions")
+
+        rtc_prefix_actions_tensor = None
+        if rtc_prefix_actions is not None:
+            rtc_prefix_actions_norm = (
+                np.asarray(rtc_prefix_actions, dtype=np.float32).copy()
+                if self.skip_normalization
+                else self.normalize_action_for_rtc(rtc_prefix_actions)
+            )
+            if rtc_prefix_actions_norm.ndim == 2:
+                rtc_prefix_actions_norm = rtc_prefix_actions_norm[None, ...]
+            expected_rtc_shape = (1, self.model.config.action_horizon, self.model.action_dim)
+            if rtc_prefix_actions_norm.shape != expected_rtc_shape:
+                raise ValueError(
+                    f"rtc_prefix_actions shape mismatch: got {rtc_prefix_actions_norm.shape}, "
+                    f"expected {expected_rtc_shape}"
+                )
+            rtc_prefix_actions_tensor = torch.from_numpy(rtc_prefix_actions_norm).to(
+                dtype=torch.float32,
+                device=self.device,
+            )
 
         # Run model inference
         t0 = time_module.perf_counter()
@@ -1087,6 +1195,8 @@ class FTP1InferenceWrapper:
             num_steps=self.num_inference_steps,
             vlm_cache=vlm_cache,
             return_vlm_cache=return_vlm_cache,
+            rtc_prefix_actions=rtc_prefix_actions_tensor,
+            rtc_frozen_future_steps=rtc_frozen_future_steps,
         )
         if return_vlm_cache:
             action, returned_vlm_cache = model_output

@@ -1,16 +1,18 @@
 import numpy as np
 import pytest
 
-from openpi.daimon_action_layout import DAIMON_ACTION_DIM
 from openpi.daimon_action_layout import DAIMON_ACTION_COLUMNS
+from openpi.daimon_action_layout import DAIMON_ACTION_DIM
 from openpi.daimon_action_layout import DAIMON_ACTION_LAYOUT_VERSION
+from openpi.daimon_action_layout import DAIMON_MAX_ACTION_INDEX
+from openpi.daimon_action_layout import DAIMON_RTC_FROZEN_FUTURE_STEPS
 from openpi.daimon_action_layout import DAIMON_STATE_DIM
 from openpi.daimon_action_layout import get_daimon_ftp1_layout_indices
 from scripts.plot_daimon_raw_client_inference import _extract_pred_as_absolute
 from scripts.plot_daimon_raw_client_inference import _extract_server_actions
 from scripts.plot_daimon_raw_client_inference import _infer_indexed_chunk
-from scripts.plot_daimon_raw_client_inference import _make_lerobot_dataset_config
 from scripts.plot_daimon_raw_client_inference import _make_action_mask
+from scripts.plot_daimon_raw_client_inference import _make_lerobot_dataset_config
 from scripts.plot_daimon_raw_client_inference import _print_horizon_metrics
 from scripts.plot_daimon_raw_client_inference import _resolve_server_contract_value
 from scripts.plot_daimon_raw_client_inference import _validate_server_action_layout
@@ -93,6 +95,7 @@ def test_indexed_inference_replans_every_ten_frames() -> None:
             }
 
     client = FakeClient()
+
     def build_observation(current_frame: int) -> tuple[dict, np.ndarray, np.ndarray]:
         return {}, np.asarray([current_frame], dtype=np.float32), np.zeros((30, 2), dtype=np.float32)
 
@@ -104,6 +107,7 @@ def test_indexed_inference_replans_every_ten_frames() -> None:
         nominal_action_horizon=30,
         output_action_horizon=30,
         action_dim=2,
+        actions_to_absolute=lambda actions, _current_raw: actions,
         replan_interval=10,
     )
 
@@ -112,6 +116,44 @@ def test_indexed_inference_replans_every_ten_frames() -> None:
     np.testing.assert_allclose(stitched[10:20], 10)
     np.testing.assert_allclose(stitched[20:30], 20)
     np.testing.assert_allclose(chunk_start_raw, [30])
+
+
+def test_indexed_inference_stops_at_25_and_converts_each_segment_with_its_current_state() -> None:
+    class FakeClient:
+        def __init__(self) -> None:
+            self.requested_indices = []
+
+        def infer(self, request: dict) -> dict:
+            action_index = request["action_index"]
+            self.requested_indices.append(action_index)
+            # Relative actions are expressed against current_raw = 30 + action_index.
+            relative_value = 100.0 - (30.0 + action_index)
+            return {
+                "actions": np.full((30, 2), relative_value, dtype=np.float32),
+                "action_index": action_index,
+                "plan_id": "same-plan",
+            }
+
+    client = FakeClient()
+
+    def build_observation(current_frame: int) -> tuple[dict, np.ndarray, np.ndarray]:
+        return {}, np.asarray([current_frame], dtype=np.float32), np.zeros((30, 2), dtype=np.float32)
+
+    stitched, _ = _infer_indexed_chunk(
+        client,
+        build_observation=build_observation,
+        frame_index_30hz=30,
+        num_30hz_frames=60,
+        nominal_action_horizon=30,
+        output_action_horizon=30,
+        action_dim=2,
+        actions_to_absolute=lambda actions, current_raw: actions + current_raw[0],
+        max_action_index=DAIMON_MAX_ACTION_INDEX,
+        replan_interval=1,
+    )
+
+    assert client.requested_indices == list(range(DAIMON_MAX_ACTION_INDEX + 1))
+    np.testing.assert_allclose(stitched, 100.0)
 
 
 def test_server_metadata_drives_contract_and_rejects_cli_mismatch() -> None:
@@ -147,6 +189,25 @@ def test_server_layout_metadata_rejects_old_version_or_column_order() -> None:
         _validate_server_action_layout({"daimon_action_layout_version": "old-layout"})
     with pytest.raises(ValueError, match="column mismatch"):
         _validate_server_action_layout({"daimon_action_columns": list(reversed(DAIMON_ACTION_COLUMNS))})
+
+
+def test_realtime_server_requires_complete_v13_contract() -> None:
+    metadata = {
+        "daimon_action_layout_version": DAIMON_ACTION_LAYOUT_VERSION,
+        "daimon_action_columns": list(DAIMON_ACTION_COLUMNS),
+        "action_joint_rep": "relative",
+        "relative_action_reference": "indexed_current_state",
+        "max_action_index": DAIMON_MAX_ACTION_INDEX,
+        "rtc_frozen_future_steps": DAIMON_RTC_FROZEN_FUTURE_STEPS,
+        "rtc_semantics": "hard_inpaint_previous_plan_before_action_index_plus_2",
+    }
+    _validate_server_action_layout(metadata, require_indexed_v13=True)
+
+    for missing_key in metadata:
+        incomplete = dict(metadata)
+        incomplete.pop(missing_key)
+        with pytest.raises(ValueError, match="Realtime server"):
+            _validate_server_action_layout(incomplete, require_indexed_v13=True)
 
 
 def test_lerobot_prompt_uses_dataset_by_default_and_allows_override(tmp_path) -> None:

@@ -1,11 +1,14 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from openpi.daimon_action_layout import DAIMON_ACTION_COLUMNS
+from openpi.daimon_action_layout import DAIMON_MAX_ACTION_INDEX
 from openpi.daimon_action_layout import DAIMON_PACKAGED_ACTION_COLUMNS
 from openpi.daimon_action_layout import DAIMON_STATE_COLUMNS
 from openpi.daimon_action_layout import get_daimon_ftp1_layout_indices
+from openpi.daimon_action_layout import get_daimon_prediction_start
 from openpi.dataset_lerobot_daimon import DaimonLeRobotDataset
 
 
@@ -44,7 +47,7 @@ def test_state_and_action_use_only_joint_gripper_slots() -> None:
     np.testing.assert_allclose(action_loss_weight[0, inactive_force_indices], 0.0)
 
 
-def test_action_loss_weights_discount_only_steps_before_index() -> None:
+def test_action_loss_weights_mask_steps_before_index() -> None:
     dataset = _dataset_without_io()
     _, action_mask = dataset._map_action_to_ftp1_layout(  # noqa: SLF001
         np.zeros((4, len(DAIMON_ACTION_COLUMNS)), dtype=np.float32)
@@ -53,7 +56,7 @@ def test_action_loss_weights_discount_only_steps_before_index() -> None:
     weights = dataset._make_action_loss_weights(action_mask, 2)  # noqa: SLF001
 
     valid = action_mask > 0
-    np.testing.assert_allclose(weights[:2][valid[:2]], 0.5)
+    np.testing.assert_allclose(weights[:2][valid[:2]], 0.0)
     np.testing.assert_allclose(weights[2:][valid[2:]], 1.0)
     np.testing.assert_allclose(weights[~valid], 0.0)
 
@@ -70,17 +73,98 @@ def test_relative_representation_changes_all_joints_and_gripper() -> None:
     )
 
 
-def test_mix_representation_keeps_gripper_absolute() -> None:
+def test_nonrelative_representation_is_rejected() -> None:
     dataset = _dataset_without_io()
     dataset.data_config.action_joint_rep = "mix"
     state = np.asarray([1, 2, 3, 4, 5, 6, 0.08], dtype=np.float32)
     actions = np.asarray([[2, 4, 6, 8, 10, 12, 0.1]], dtype=np.float32)
-    represented = dataset._convert_actions_to_configured_joint_rep(state, actions)  # noqa: SLF001
-    np.testing.assert_allclose(
-        represented[0],
-        [1, 2, 3, 4, 5, 6, 0.1],
-        atol=1e-7,
+    with pytest.raises(ValueError, match="requires action_joint_rep='relative'"):
+        dataset._convert_actions_to_configured_joint_rep(state, actions)  # noqa: SLF001
+
+
+def test_indexed_sample_expresses_actions_relative_to_indexed_state() -> None:
+    dataset = _dataset_without_io()
+    dataset.action_horizon = 30
+    dataset.episode_infos = [SimpleNamespace(length_30hz=30, left_tactile_len=1, right_tactile_len=1)]
+    dataset.skip_normalization = True
+    dataset.domain_name = "daimon"
+    dataset.tactile_sensor_name = "daimon"
+
+    robot_joints = np.repeat(np.arange(30, dtype=np.float32)[:, None], len(DAIMON_STATE_COLUMNS), axis=1)
+    robot_actions = robot_joints + 10.0
+    episode = {
+        "robot_joints": robot_joints,
+        "robot_actions": robot_actions,
+        "front_frame_indices": np.arange(30),
+        "left_camera_frame_indices": np.arange(30),
+        "prompts": ["move"] * 30,
+    }
+    dataset._global_to_episode_frame = lambda _: (0, 0)  # type: ignore[method-assign]  # noqa: SLF001
+    dataset._load_episode = lambda _: episode  # type: ignore[method-assign]  # noqa: SLF001
+    dataset._read_camera_frame = (  # type: ignore[method-assign]  # noqa: SLF001
+        lambda *_: np.zeros((1, 1, 3), dtype=np.uint8)
     )
+    dataset._read_tactile_history = (  # type: ignore[method-assign]  # noqa: SLF001
+        lambda *_: np.zeros((6, 1, 1, 3), dtype=np.uint8)
+    )
+
+    sample_at_zero = dataset.get_indexed_sample(0, 0)
+    sample_at_five = dataset.get_indexed_sample(0, 5)
+    joint_indices, gripper_indices = get_daimon_ftp1_layout_indices(48, arm_side="left")
+    active_indices = [*joint_indices, *gripper_indices]
+
+    np.testing.assert_allclose(sample_at_zero["actions"][:, active_indices], robot_actions - robot_joints[0])
+    np.testing.assert_allclose(sample_at_five["actions"][:, active_indices], robot_actions - robot_joints[5])
+    np.testing.assert_allclose(
+        sample_at_five["actions"][:, active_indices],
+        sample_at_zero["actions"][:, active_indices] - 5.0,
+    )
+    np.testing.assert_allclose(sample_at_five["action_mask"][:, active_indices], 1.0)
+    np.testing.assert_allclose(sample_at_five["action_loss_weight"][:7, active_indices], 0.0)
+    np.testing.assert_allclose(sample_at_five["action_loss_weight"][7:, active_indices], 1.0)
+    np.testing.assert_allclose(sample_at_zero["chunk_start_state"][0, active_indices], robot_joints[0])
+    np.testing.assert_allclose(sample_at_five["chunk_start_state"][0, active_indices], robot_joints[0])
+    np.testing.assert_array_equal(sample_at_five["chunk_start_state_mask"], np.ones((1,), dtype=np.bool_))
+    np.testing.assert_allclose(sample_at_five["state"][0, active_indices], robot_joints[5])
+
+
+def test_daimon_rtc_prediction_window_reserves_two_future_steps_and_stops_at_25() -> None:
+    assert get_daimon_prediction_start(0) == 0
+    assert get_daimon_prediction_start(5) == 7
+    assert get_daimon_prediction_start(DAIMON_MAX_ACTION_INDEX) == 27
+    dataset = _dataset_without_io()
+    max_index_weights = dataset._make_action_loss_weights(  # noqa: SLF001
+        np.ones((30, 1), dtype=np.float32),
+        get_daimon_prediction_start(DAIMON_MAX_ACTION_INDEX),
+    )
+    np.testing.assert_array_equal(max_index_weights[:27], 0.0)
+    np.testing.assert_array_equal(max_index_weights[27:], 1.0)
+    for invalid_index in (26, 29):
+        with pytest.raises(ValueError, match=r"\[0, 25\]"):
+            get_daimon_prediction_start(invalid_index)
+        with pytest.raises(ValueError, match=r"\[0, 25\]"):
+            dataset.get_indexed_sample(0, invalid_index)
+
+
+def test_streaming_norm_stats_include_every_indexed_action_reference() -> None:
+    dataset = _dataset_without_io()
+    dataset.action_horizon = 2
+    dataset.episode_infos = [SimpleNamespace(length_30hz=2)]
+
+    robot_joints = np.asarray([[0.0] * 7, [5.0] * 7], dtype=np.float32)
+    robot_actions = np.asarray([[10.0] * 7, [20.0] * 7], dtype=np.float32)
+    episode = {"robot_joints": robot_joints, "robot_actions": robot_actions}
+    dataset._global_to_episode_frame = lambda _: (0, 0)  # type: ignore[method-assign]  # noqa: SLF001
+    dataset._load_lerobot_jsonl_episode_metadata = lambda _: episode  # type: ignore[method-assign]  # noqa: SLF001
+
+    stats = dataset._generate_streaming_zscore_stats([0], None)  # noqa: SLF001
+    joint_indices, gripper_indices = get_daimon_ftp1_layout_indices(48, arm_side="left")
+    active_indices = [*joint_indices, *gripper_indices]
+
+    # Index 0 contributes [10, 20]. In this two-step miniature horizon,
+    # index 1's two-frame RTC buffer leaves no replaceable action.
+    np.testing.assert_allclose(stats["params"]["actions"]["mean"][active_indices], 15.0)
+    np.testing.assert_allclose(stats["params"]["state"]["mean"][active_indices], 2.5)
 
 
 def test_extract_uses_independent_state_and_action_column_windows() -> None:

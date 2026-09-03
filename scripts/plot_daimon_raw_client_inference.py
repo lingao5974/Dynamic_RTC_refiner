@@ -32,6 +32,8 @@ from openpi.daimon_action_layout import DAIMON_ARM_JOINT_DIM  # noqa: E402
 from openpi.daimon_action_layout import DAIMON_ACTION_COLUMNS  # noqa: E402
 from openpi.daimon_action_layout import DAIMON_ACTION_DIM  # noqa: E402
 from openpi.daimon_action_layout import DAIMON_ACTION_LAYOUT_VERSION  # noqa: E402
+from openpi.daimon_action_layout import DAIMON_MAX_ACTION_INDEX  # noqa: E402
+from openpi.daimon_action_layout import DAIMON_RTC_FROZEN_FUTURE_STEPS  # noqa: E402
 from openpi.daimon_action_layout import DAIMON_STATE_COLUMNS  # noqa: E402
 from openpi.daimon_action_layout import DAIMON_STATE_DIM  # noqa: E402
 from openpi.daimon_action_layout import get_daimon_ftp1_layout_indices  # noqa: E402
@@ -222,19 +224,40 @@ def _resolve_server_contract_value(
     return cli_value
 
 
-def _validate_server_action_layout(server_metadata: dict) -> None:
+def _validate_server_action_layout(server_metadata: dict, *, require_indexed_v13: bool = False) -> None:
     server_layout_version = server_metadata.get("daimon_action_layout_version")
-    if server_layout_version not in {None, "", DAIMON_ACTION_LAYOUT_VERSION}:
+    if require_indexed_v13 and server_layout_version != DAIMON_ACTION_LAYOUT_VERSION:
+        raise ValueError(
+            "Realtime server must advertise the exact Daimon action layout: "
+            f"client={DAIMON_ACTION_LAYOUT_VERSION!r}, server={server_layout_version!r}"
+        )
+    if not require_indexed_v13 and server_layout_version not in {None, "", DAIMON_ACTION_LAYOUT_VERSION}:
         raise ValueError(
             "Daimon action layout mismatch: "
             f"client={DAIMON_ACTION_LAYOUT_VERSION!r}, server={server_layout_version!r}"
         )
     server_action_columns = server_metadata.get("daimon_action_columns")
+    if require_indexed_v13 and server_action_columns is None:
+        raise ValueError("Realtime server must advertise daimon_action_columns")
     if server_action_columns is not None and tuple(server_action_columns) != DAIMON_ACTION_COLUMNS:
         raise ValueError(
             "Daimon action column mismatch: "
             f"client={list(DAIMON_ACTION_COLUMNS)!r}, server={list(server_action_columns)!r}"
         )
+    if require_indexed_v13:
+        required_values = {
+            "action_joint_rep": "relative",
+            "relative_action_reference": "indexed_current_state",
+            "max_action_index": DAIMON_MAX_ACTION_INDEX,
+            "rtc_frozen_future_steps": DAIMON_RTC_FROZEN_FUTURE_STEPS,
+            "rtc_semantics": "hard_inpaint_previous_plan_before_action_index_plus_2",
+        }
+        for name, expected in required_values.items():
+            if server_metadata.get(name) != expected:
+                raise ValueError(
+                    f"Realtime server contract mismatch for {name}: "
+                    f"expected {expected!r}, got {server_metadata.get(name)!r}"
+                )
 
 
 def _extract_server_actions(
@@ -317,19 +340,27 @@ def _infer_indexed_chunk(
     nominal_action_horizon: int,
     output_action_horizon: int,
     action_dim: int,
+    actions_to_absolute: Callable[[np.ndarray, np.ndarray], np.ndarray],
+    max_action_index: int = DAIMON_MAX_ACTION_INDEX,
     replan_interval: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Replay one cached VLM plan and keep one segment from each indexed inference."""
+    """Replay one cached plan and stitch segments in a shared absolute frame."""
     if replan_interval <= 0:
         raise ValueError(f"replan_interval must be positive, got {replan_interval}")
     valid_coarse_steps = min(nominal_action_horizon, num_30hz_frames - frame_index_30hz)
     if valid_coarse_steps <= 0:
         raise ValueError(f"No indexed action remains at frame30={frame_index_30hz}")
+    if not 0 <= max_action_index < nominal_action_horizon:
+        raise ValueError(
+            f"max_action_index must be in [0, {nominal_action_horizon - 1}], got {max_action_index}"
+        )
 
-    stitched_actions = np.full((output_action_horizon, action_dim), np.nan, dtype=np.float32)
+    stitched_actions = None
     plan_id = None
     chunk_start_raw = None
-    for action_index in range(0, valid_coarse_steps, replan_interval):
+    request_limit = min(valid_coarse_steps, max_action_index + 1)
+    requested_indices = list(range(0, request_limit, replan_interval))
+    for request_i, action_index in enumerate(requested_indices):
         obs, current_raw, _ = build_observation(frame_index_30hz + action_index)
         request = dict(obs)
         request["new_chunk"] = action_index == 0
@@ -357,10 +388,30 @@ def _infer_indexed_chunk(
             expected_action_horizon=output_action_horizon,
             expected_action_dim=action_dim,
         )
-        segment_end = min(action_index + replan_interval, valid_coarse_steps, output_action_horizon)
-        stitched_actions[action_index:segment_end] = actions[action_index:segment_end]
+        absolute_actions = np.asarray(actions_to_absolute(actions, np.asarray(current_raw)), dtype=np.float32)
+        if absolute_actions.ndim != 2 or absolute_actions.shape[0] != output_action_horizon:
+            raise ValueError(
+                "actions_to_absolute must return shape "
+                f"({output_action_horizon}, D), got {absolute_actions.shape}"
+            )
+        if not np.all(np.isfinite(absolute_actions)):
+            raise ValueError("actions_to_absolute returned NaN/Inf")
+        if stitched_actions is None:
+            stitched_actions = np.full_like(absolute_actions, np.nan, dtype=np.float32)
+        elif absolute_actions.shape != stitched_actions.shape:
+            raise ValueError(
+                f"Absolute action shape changed within indexed rollout: {stitched_actions.shape} -> "
+                f"{absolute_actions.shape}"
+            )
+        is_last_request = request_i == len(requested_indices) - 1
+        segment_end = (
+            min(valid_coarse_steps, output_action_horizon)
+            if is_last_request
+            else min(action_index + replan_interval, valid_coarse_steps, output_action_horizon)
+        )
+        stitched_actions[action_index:segment_end] = absolute_actions[action_index:segment_end]
 
-    if chunk_start_raw is None:
+    if chunk_start_raw is None or stitched_actions is None:
         raise RuntimeError("Indexed rollout did not produce a chunk-start state")
     return stitched_actions, chunk_start_raw
 
@@ -1038,8 +1089,8 @@ def main() -> None:
     server_metadata = client.get_server_metadata()
     print("server_metadata:", server_metadata)
 
-    _validate_server_action_layout(server_metadata)
     policy_mode = _resolve_policy_mode(args.policy_mode, server_metadata)
+    _validate_server_action_layout(server_metadata, require_indexed_v13=policy_mode == "realtime")
     args.action_joint_rep = _resolve_server_contract_value(
         "action_joint_rep",
         args.action_joint_rep,
@@ -1090,6 +1141,21 @@ def main() -> None:
             "Layout mismatch: "
             f"2*{single_arm_action_rep_dim}+9+{reserved_action_dim}={expected_action_dim}, "
             f"but server action_dim={action_dim}"
+        )
+    indexed_max_action_index = int(server_metadata.get("max_action_index", DAIMON_MAX_ACTION_INDEX))
+    if policy_mode == "realtime" and indexed_max_action_index != DAIMON_MAX_ACTION_INDEX:
+        raise ValueError(
+            f"Realtime server max_action_index must be {DAIMON_MAX_ACTION_INDEX}, "
+            f"got {indexed_max_action_index}"
+        )
+
+    def indexed_actions_to_absolute(actions: np.ndarray, current_raw: np.ndarray) -> np.ndarray:
+        return _extract_pred_as_absolute(
+            actions,
+            current_raw,
+            single_arm_action_rep_dim,
+            args.arm_side,
+            args.action_joint_rep,
         )
 
     data_dir = pathlib.Path(args.data_dir).expanduser()
@@ -1152,7 +1218,7 @@ def main() -> None:
                 if args.print_prompt:
                     prompt_obs, _, _ = build_observation(frame_index)
                     _print_prompt_debug(prompt_obs, source="lerobot", frame_index_30hz=frame_index)
-                pred_actions, current_raw = _infer_indexed_chunk(
+                pred_abs, _ = _infer_indexed_chunk(
                     client,
                     build_observation=build_observation,
                     frame_index_30hz=frame_index,
@@ -1160,6 +1226,8 @@ def main() -> None:
                     nominal_action_horizon=action_horizon,
                     output_action_horizon=output_action_horizon,
                     action_dim=action_dim,
+                    actions_to_absolute=indexed_actions_to_absolute,
+                    max_action_index=indexed_max_action_index,
                     replan_interval=args.indexed_replan_interval,
                 )
             else:
@@ -1177,13 +1245,13 @@ def main() -> None:
                     expected_action_horizon=action_horizon,
                     expected_action_dim=action_dim,
                 )
-            pred_abs = _extract_pred_as_absolute(
-                pred_actions,
-                current_raw,
-                single_arm_action_rep_dim,
-                args.arm_side,
-                args.action_joint_rep,
-            )
+                pred_abs = _extract_pred_as_absolute(
+                    pred_actions,
+                    current_raw,
+                    single_arm_action_rep_dim,
+                    args.arm_side,
+                    args.action_joint_rep,
+                )
             pred_abs = pred_abs[: len(raw_future)]
             if policy_mode == "vtla":
                 gripper_plot_writer.save_vtla(pred_abs, frame_index_30hz=frame_index)
@@ -1223,7 +1291,7 @@ def main() -> None:
                     if args.print_prompt and chunk_i == 0:
                         prompt_obs, _, _ = build_observation(frame_index)
                         _print_prompt_debug(prompt_obs, source="lerobot", frame_index_30hz=frame_index)
-                    pred_actions, current_raw = _infer_indexed_chunk(
+                    pred_abs, _ = _infer_indexed_chunk(
                         client,
                         build_observation=build_observation,
                         frame_index_30hz=frame_index,
@@ -1231,6 +1299,8 @@ def main() -> None:
                         nominal_action_horizon=action_horizon,
                         output_action_horizon=output_action_horizon,
                         action_dim=action_dim,
+                        actions_to_absolute=indexed_actions_to_absolute,
+                        max_action_index=indexed_max_action_index,
                         replan_interval=args.indexed_replan_interval,
                     )
                 else:
@@ -1248,13 +1318,13 @@ def main() -> None:
                         expected_action_horizon=action_horizon,
                         expected_action_dim=action_dim,
                     )
-                pred_abs = _extract_pred_as_absolute(
-                    pred_actions,
-                    current_raw,
-                    single_arm_action_rep_dim,
-                    args.arm_side,
-                    args.action_joint_rep,
-                )
+                    pred_abs = _extract_pred_as_absolute(
+                        pred_actions,
+                        current_raw,
+                        single_arm_action_rep_dim,
+                        args.arm_side,
+                        args.action_joint_rep,
+                    )
                 if policy_mode == "vtla":
                     gripper_plot_writer.save_vtla(pred_abs, frame_index_30hz=frame_index)
                 output_start = frame_index * realtime_upsample_factor
@@ -1316,7 +1386,7 @@ def main() -> None:
                 if args.print_prompt:
                     prompt_obs, _, _ = build_observation(frame_index)
                     _print_prompt_debug(prompt_obs, source="raw", frame_index_30hz=frame_index)
-                pred_actions, current_raw = _infer_indexed_chunk(
+                pred_abs, _ = _infer_indexed_chunk(
                     client,
                     build_observation=build_observation,
                     frame_index_30hz=frame_index,
@@ -1324,6 +1394,8 @@ def main() -> None:
                     nominal_action_horizon=action_horizon,
                     output_action_horizon=output_action_horizon,
                     action_dim=action_dim,
+                    actions_to_absolute=indexed_actions_to_absolute,
+                    max_action_index=indexed_max_action_index,
                     replan_interval=args.indexed_replan_interval,
                 )
             else:
@@ -1350,13 +1422,13 @@ def main() -> None:
                     expected_action_horizon=action_horizon,
                     expected_action_dim=action_dim,
                 )
-            pred_abs = _extract_pred_as_absolute(
-                pred_actions,
-                current_raw,
-                single_arm_action_rep_dim,
-                args.arm_side,
-                args.action_joint_rep,
-            )
+                pred_abs = _extract_pred_as_absolute(
+                    pred_actions,
+                    current_raw,
+                    single_arm_action_rep_dim,
+                    args.arm_side,
+                    args.action_joint_rep,
+                )
             pred_abs = pred_abs[: len(raw_future)]
             if policy_mode == "vtla":
                 gripper_plot_writer.save_vtla(pred_abs, frame_index_30hz=frame_index)
@@ -1413,7 +1485,7 @@ def main() -> None:
                     if args.print_prompt and chunk_i == 0:
                         prompt_obs, _, _ = build_observation(frame_index)
                         _print_prompt_debug(prompt_obs, source="raw", frame_index_30hz=frame_index)
-                    pred_actions, current_raw = _infer_indexed_chunk(
+                    pred_abs, _ = _infer_indexed_chunk(
                         client,
                         build_observation=build_observation,
                         frame_index_30hz=frame_index,
@@ -1421,6 +1493,8 @@ def main() -> None:
                         nominal_action_horizon=action_horizon,
                         output_action_horizon=output_action_horizon,
                         action_dim=action_dim,
+                        actions_to_absolute=indexed_actions_to_absolute,
+                        max_action_index=indexed_max_action_index,
                         replan_interval=args.indexed_replan_interval,
                     )
                 else:
@@ -1447,13 +1521,13 @@ def main() -> None:
                         expected_action_horizon=action_horizon,
                         expected_action_dim=action_dim,
                     )
-                pred_abs = _extract_pred_as_absolute(
-                    pred_actions,
-                    current_raw,
-                    single_arm_action_rep_dim,
-                    args.arm_side,
-                    args.action_joint_rep,
-                )
+                    pred_abs = _extract_pred_as_absolute(
+                        pred_actions,
+                        current_raw,
+                        single_arm_action_rep_dim,
+                        args.arm_side,
+                        args.action_joint_rep,
+                    )
                 if policy_mode == "vtla":
                     gripper_plot_writer.save_vtla(pred_abs, frame_index_30hz=frame_index)
                 output_start = frame_index * realtime_upsample_factor

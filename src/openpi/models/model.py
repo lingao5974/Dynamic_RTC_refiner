@@ -96,6 +96,11 @@ class Observation(Generic[ArrayT]):
     state: at.Float[ArrayT, "*b s"] | at.Float[ArrayT, "*b Ts s"]
     # State masks, with one bool per state timestep/token.
     state_masks: at.Bool[ArrayT, "*b"] | at.Bool[ArrayT, "*b Ts"] | None = None
+    # State captured at the start of the current action chunk. Indexed FTP1
+    # encodes this separately from the refreshed current state.
+    chunk_start_state: at.Float[ArrayT, "*b s"] | at.Float[ArrayT, "*b Ts s"] | None = None
+    # Chunk-start state masks, with one bool per state timestep/token.
+    chunk_start_state_masks: at.Bool[ArrayT, "*b"] | at.Bool[ArrayT, "*b Ts"] | None = None
     # Image function areas.
     image_function_areas: dict[str, at.Int[ArrayT, "*b"]] | None = None
 
@@ -126,8 +131,8 @@ class Observation(Generic[ArrayT]):
     action_masks: at.Float[ArrayT, "*b Ta d"] | None = None
     # Optional per-element action loss multipliers. These do not change action validity.
     action_loss_weights: at.Float[ArrayT, "*b Ta d"] | None = None
-    # Current execution position inside the fixed action chunk. This is a categorical
-    # model condition and never removes action targets.
+    # Current execution position inside the fixed action chunk. This is a
+    # categorical condition; dataset loss weights decide which targets train.
     action_index: at.Int[ArrayT, "*b"] | None = None
 
     @classmethod
@@ -147,6 +152,8 @@ class Observation(Generic[ArrayT]):
             image_masks=data["image_mask"],
             state=data["state"],
             state_masks=data.get("state_mask"),
+            chunk_start_state=data.get("chunk_start_state"),
+            chunk_start_state_masks=data.get("chunk_start_state_mask"),
             tokenized_prompt=data.get("tokenized_prompt"),
             tokenized_prompt_mask=data.get("tokenized_prompt_mask"),
             token_ar_mask=data.get("token_ar_mask", None),
@@ -172,6 +179,12 @@ class Observation(Generic[ArrayT]):
             result["state_mask"] = result.pop("state_masks")
         else:
             result.pop("state_masks", None)
+        if result["chunk_start_state_masks"] is not None:
+            result["chunk_start_state_mask"] = result.pop("chunk_start_state_masks")
+        else:
+            result.pop("chunk_start_state_masks")
+        if result["chunk_start_state"] is None:
+            result.pop("chunk_start_state")
         if "tactiles" in result and result["tactiles"] is not None:
             result["tactile"] = result.pop("tactiles")
         if "tactile_function_areas" in result and result["tactile_function_areas"] is not None:

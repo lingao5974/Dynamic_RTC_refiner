@@ -23,65 +23,222 @@ from openpi_client import base_policy  # noqa: E402
 
 from openpi.daimon_action_layout import DAIMON_ACTION_COLUMNS  # noqa: E402
 from openpi.daimon_action_layout import DAIMON_ACTION_LAYOUT_VERSION  # noqa: E402
+from openpi.daimon_action_layout import DAIMON_MAX_ACTION_INDEX  # noqa: E402
+from openpi.daimon_action_layout import DAIMON_RTC_FROZEN_FUTURE_STEPS  # noqa: E402
+from openpi.daimon_action_layout import get_daimon_ftp1_layout_indices  # noqa: E402
+from openpi.daimon_action_layout import get_daimon_prediction_start  # noqa: E402
+
+
+def _positive_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {parsed}")
+    return parsed
+
+
+def _reanchor_rtc_actions(
+    actions: np.ndarray,
+    previous_state: np.ndarray,
+    current_state: np.ndarray,
+    *,
+    action_joint_rep: str,
+    single_arm_action_rep_dim: int,
+) -> np.ndarray:
+    """Express a previous chunk relative to the current indexed state."""
+    actions = np.asarray(actions, dtype=np.float32).copy()
+    previous_state = np.asarray(previous_state, dtype=np.float32)
+    current_state = np.asarray(current_state, dtype=np.float32)
+    if previous_state.shape != current_state.shape:
+        raise ValueError(
+            f"RTC state shape changed within a plan: {previous_state.shape} -> {current_state.shape}"
+        )
+    previous_row = previous_state.reshape(-1, previous_state.shape[-1])[-1]
+    current_row = current_state.reshape(-1, current_state.shape[-1])[-1]
+    if actions.shape[-1] != previous_row.shape[-1]:
+        raise ValueError(
+            f"RTC action/state dimension mismatch: actions={actions.shape}, state={previous_state.shape}"
+        )
+
+    joint_indices, gripper_indices = get_daimon_ftp1_layout_indices(
+        single_arm_action_rep_dim,
+        arm_side="left",
+    )
+    if action_joint_rep == "relative":
+        relative_indices = [*joint_indices, *gripper_indices]
+    elif action_joint_rep == "mix":
+        relative_indices = list(joint_indices)
+    elif action_joint_rep == "abs":
+        relative_indices = []
+    else:
+        raise ValueError(f"Unsupported action_joint_rep={action_joint_rep!r}")
+    actions[..., relative_indices] += previous_row[relative_indices] - current_row[relative_indices]
+    return actions
+
+
+def _resolve_daimon_action_mask(
+    supplied_mask: np.ndarray | None,
+    *,
+    action_dim: int,
+    single_arm_action_rep_dim: int,
+) -> np.ndarray:
+    """Build the Daimon layout mask and reject activation of untrained slots."""
+    joints, gripper = get_daimon_ftp1_layout_indices(single_arm_action_rep_dim, arm_side="left")
+    active_indices = [*joints, *gripper]
+    if max(active_indices) >= action_dim:
+        raise ValueError(
+            f"state/action dimension {action_dim} cannot represent Daimon layout index {max(active_indices)}"
+        )
+    layout_mask = np.zeros((1, 30, action_dim), dtype=np.float32)
+    layout_mask[:, :, active_indices] = 1.0
+    if supplied_mask is None:
+        return layout_mask
+
+    supplied = np.asarray(supplied_mask, dtype=np.float32)
+    if supplied.ndim == 1 and supplied.shape == (action_dim,):
+        supplied = np.broadcast_to(supplied[None, None, :], layout_mask.shape).copy()
+    elif supplied.ndim == 2 and supplied.shape == (30, action_dim):
+        supplied = supplied[None, ...]
+    if supplied.shape != layout_mask.shape:
+        raise ValueError(f"action_mask must have shape {layout_mask.shape}, got {supplied.shape}")
+    supplied_binary = (supplied > 0).astype(np.float32)
+    if not np.array_equal(supplied_binary, layout_mask):
+        raise ValueError("action_mask must exactly match the fixed Daimon action layout")
+    return layout_mask
+
+
+def _validate_daimon_action_joint_rep(action_joint_rep: str) -> None:
+    if action_joint_rep != "relative":
+        raise ValueError(
+            "Daimon indexed VTLA v13 requires checkpoint action_joint_rep='relative', "
+            f"got {action_joint_rep!r}"
+        )
 
 
 class FTP1DaimonWebsocketPolicy(base_policy.BasePolicy):
     """Per-connection indexed planner with a reusable chunk-start VLM cache."""
 
-    def __init__(self, wrapper):
+    def __init__(self, wrapper, *, action_joint_rep: str = "relative", single_arm_action_rep_dim: int = 48):
         self._wrapper = wrapper
+        self._action_joint_rep = action_joint_rep
+        self._single_arm_action_rep_dim = single_arm_action_rep_dim
         self._vlm_cache = None
         self._plan_id: str | None = None
+        self._chunk_start_state: np.ndarray | None = None
+        self._latest_actions: np.ndarray | None = None
+        self._latest_reference_state: np.ndarray | None = None
+        self._last_action_index: int | None = None
 
     def infer(self, obs: dict) -> dict:
         action_index = obs.get("action_index", 0)
         if isinstance(action_index, bool | np.bool_) or not isinstance(action_index, int | np.integer):
             raise TypeError(f"action_index must be an integer, got {type(action_index).__name__}")
         action_index = int(action_index)
-        if not 0 <= action_index < 30:
-            raise ValueError(f"action_index must be in [0, 30), got {action_index}")
+        if not 0 <= action_index <= DAIMON_MAX_ACTION_INDEX:
+            raise ValueError(f"action_index must be in [0, {DAIMON_MAX_ACTION_INDEX}], got {action_index}")
         new_chunk = obs.get("new_chunk", action_index == 0)
         if not isinstance(new_chunk, bool | np.bool_):
             raise TypeError("new_chunk must be a boolean")
         if new_chunk and action_index != 0:
             raise ValueError("A new chunk must start at action_index=0")
+        if not new_chunk and action_index == 0:
+            raise ValueError("A continuation requires action_index>=1")
+        current_state = np.asarray(obs["state"], dtype=np.float32)
+        expected_state_shape = (1, self._wrapper.get_state_dim())
+        if current_state.shape != expected_state_shape:
+            raise ValueError(f"state must have shape {expected_state_shape}, got {current_state.shape}")
+        if not np.all(np.isfinite(current_state)):
+            raise ValueError("state contains NaN/Inf")
         if not new_chunk:
             supplied_plan_id = obs.get("plan_id")
             if self._vlm_cache is None or self._plan_id is None:
                 raise RuntimeError("No active plan; start with action_index=0,new_chunk=True")
             if not isinstance(supplied_plan_id, str) or supplied_plan_id != self._plan_id:
                 raise ValueError("Missing or stale plan_id")
+            if self._latest_actions is None or self._latest_reference_state is None:
+                raise RuntimeError("RTC state is unavailable; start a new chunk at action_index=0")
+            if self._last_action_index is not None and action_index < self._last_action_index:
+                raise ValueError(
+                    "action_index cannot move backwards within a plan: "
+                    f"last={self._last_action_index}, current={action_index}"
+                )
+        request_chunk_start_state = current_state.copy() if new_chunk else self._chunk_start_state
+        if request_chunk_start_state is None:
+            raise RuntimeError("Chunk-start state is unavailable; start a new chunk at action_index=0")
 
         inference_kwargs = {
             "images": obs["images"],
-            "state": obs["state"],
+            "state": current_state,
+            "chunk_start_state": request_chunk_start_state,
             "prompt": str(obs.get("prompt", "tactile robot episode.")),
             "tactiles": obs.get("tactiles"),
             "tactile_function_areas": obs.get("tactile_function_areas"),
             "tactile_sensors": obs.get("tactile_sensors"),
-            "action_mask": obs.get("action_mask"),
+            "action_mask": _resolve_daimon_action_mask(
+                obs.get("action_mask"),
+                action_dim=current_state.shape[-1],
+                single_arm_action_rep_dim=self._single_arm_action_rep_dim,
+            ),
             "action_index": action_index,
+            "rtc_frozen_future_steps": DAIMON_RTC_FROZEN_FUTURE_STEPS,
         }
+        new_vlm_cache = None
         if new_chunk:
-            actions, self._vlm_cache = self._wrapper.infer(
+            actions, new_vlm_cache = self._wrapper.infer(
                 **inference_kwargs,
                 return_vlm_cache=True,
             )
-            self._plan_id = uuid.uuid4().hex
+            if new_vlm_cache is None:
+                raise ValueError("Indexed wrapper returned an empty VLM cache for a new chunk")
         else:
+            inference_kwargs["rtc_prefix_actions"] = _reanchor_rtc_actions(
+                self._latest_actions,
+                self._latest_reference_state,
+                current_state,
+                action_joint_rep=self._action_joint_rep,
+                single_arm_action_rep_dim=self._single_arm_action_rep_dim,
+            )
             actions = self._wrapper.infer(
                 **inference_kwargs,
                 vlm_cache=self._vlm_cache,
             )
+
+        actions = np.asarray(actions, dtype=np.float32)
+        expected_action_shape = (30, current_state.shape[-1])
+        if actions.shape != expected_action_shape:
+            raise ValueError(
+                f"Indexed wrapper actions must have shape {expected_action_shape}, got {actions.shape}"
+            )
+        if not np.all(np.isfinite(actions)):
+            raise ValueError("Indexed wrapper actions contain NaN/Inf")
+        actions = actions.copy()
+
+        # Commit all per-plan state only after every wrapper output has passed validation.
+        if new_chunk:
+            self._vlm_cache = new_vlm_cache
+            self._plan_id = uuid.uuid4().hex
+            self._chunk_start_state = request_chunk_start_state.copy()
+        self._latest_actions = actions
+        self._latest_reference_state = current_state.copy()
+        self._last_action_index = action_index
+        prediction_from = get_daimon_prediction_start(action_index)
         return {
             "actions": actions,
             "action_index": action_index,
             "plan_id": self._plan_id,
+            "valid_from": action_index,
+            "valid_mask": np.arange(30) >= action_index,
+            "prediction_from": prediction_from,
+            "rtc_frozen_until": prediction_from,
+            "rtc_frozen_future_steps": DAIMON_RTC_FROZEN_FUTURE_STEPS,
         }
 
     def reset(self) -> None:
         self._vlm_cache = None
         self._plan_id = None
+        self._chunk_start_state = None
+        self._latest_actions = None
+        self._latest_reference_state = None
+        self._last_action_index = None
 
 
 def _load_checkpoint_action_contract(checkpoint_dir: pathlib.Path) -> dict:
@@ -166,7 +323,7 @@ def main() -> None:
     parser.add_argument("--device", default="cuda:7")
     parser.add_argument("--domain_name", default="daimon")
     parser.add_argument("--tactile_input_config_file", default=None)
-    parser.add_argument("--num_inference_steps", type=int, default=10)
+    parser.add_argument("--num_inference_steps", type=_positive_int, default=10)
     parser.add_argument(
         "--action_joint_rep",
         choices=("abs", "relative", "mix"),
@@ -210,10 +367,9 @@ def main() -> None:
         fallback=FTP1_RESERVED_ACTION_DIM,
         cast=int,
     )
-    if action_joint_rep not in {"abs", "relative", "mix"}:
-        raise ValueError(f"Unsupported checkpoint action_joint_rep={action_joint_rep!r}")
+    _validate_daimon_action_joint_rep(action_joint_rep)
     saved_layout_version = saved_contract.get("daimon_action_layout_version")
-    if saved_layout_version not in {None, "", DAIMON_ACTION_LAYOUT_VERSION}:
+    if saved_layout_version != DAIMON_ACTION_LAYOUT_VERSION:
         raise ValueError(
             "Checkpoint Daimon action layout mismatch: "
             f"code={DAIMON_ACTION_LAYOUT_VERSION!r}, checkpoint={saved_layout_version!r}"
@@ -234,10 +390,14 @@ def main() -> None:
         "action_horizon": wrapper.get_action_horizon(),
         "state_dim": wrapper.get_state_dim(),
         "action_joint_rep": action_joint_rep,
+        "relative_action_reference": "indexed_current_state",
         "subframe_policy": "subframe0_only",
         "tactile_history_frames": 6,
         "requires_plan_id_for_continuation": True,
         "returns_full_action_chunk": True,
+        "max_action_index": DAIMON_MAX_ACTION_INDEX,
+        "rtc_frozen_future_steps": DAIMON_RTC_FROZEN_FUTURE_STEPS,
+        "rtc_semantics": "hard_inpaint_previous_plan_before_action_index_plus_2",
         "single_arm_action_rep_dim": single_arm_action_rep_dim,
         "reserved_action_dim": reserved_action_dim,
         "daimon_action_layout_version": DAIMON_ACTION_LAYOUT_VERSION,
@@ -247,7 +407,11 @@ def main() -> None:
         host=args.host,
         port=args.port,
         metadata=metadata,
-        policy_factory=lambda: FTP1DaimonWebsocketPolicy(wrapper),
+        policy_factory=lambda: FTP1DaimonWebsocketPolicy(
+            wrapper,
+            action_joint_rep=action_joint_rep,
+            single_arm_action_rep_dim=single_arm_action_rep_dim,
+        ),
     ).serve_forever()
 
 

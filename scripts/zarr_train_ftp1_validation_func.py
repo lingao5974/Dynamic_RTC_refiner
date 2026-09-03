@@ -18,6 +18,39 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 
+def combine_validation_action_masks(
+    action_masks: torch.Tensor,
+    action_loss_weights: torch.Tensor | None,
+) -> torch.Tensor:
+    """Exclude unsupervised indexed prefixes from validation metrics and plots."""
+    mask = action_masks.to(dtype=torch.bool)
+    if action_loss_weights is not None:
+        if action_loss_weights.shape != action_masks.shape:
+            raise ValueError(
+                f"action_loss_weights shape {tuple(action_loss_weights.shape)} does not match "
+                f"action_masks {tuple(action_masks.shape)}"
+            )
+        mask = mask & (action_loss_weights > 0)
+    return mask
+
+
+def get_rtc_validation_prefix(
+    action_index: torch.Tensor | None,
+    normalized_gt_actions: torch.Tensor,
+) -> torch.Tensor | None:
+    """Use normalized GT as the prior plan when evaluating indexed continuation."""
+    if action_index is None:
+        return None
+    indices = torch.as_tensor(action_index, device=normalized_gt_actions.device)
+    if indices.ndim == 2 and indices.shape[1] == 1:
+        indices = indices[:, 0]
+    if indices.ndim != 1 or indices.shape[0] != normalized_gt_actions.shape[0]:
+        raise ValueError(
+            f"action_index must have shape ({normalized_gt_actions.shape[0]},), got {tuple(indices.shape)}"
+        )
+    return normalized_gt_actions if torch.any(indices > 0) else None
+
+
 def get_action_dim_labels(
     single_arm_action_rep_dim: int,
     arm_joints_dim: int,

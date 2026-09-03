@@ -37,8 +37,10 @@ from openpi.models_pytorch.ftp1_model_config import FTP1_SINGLE_ARM_JOINT_DIM, F
 from scripts.train_pytorch import init_logging, set_seed
 from scripts.zarr_train_ftp1_utils import load_ftp1_model, print_model_statistics
 from scripts.zarr_train_ftp1_validation_func import (
-    compute_validation_metrics,
     aggregate_validation_metrics,
+    combine_validation_action_masks,
+    compute_validation_metrics,
+    get_rtc_validation_prefix,
 )
 
 
@@ -267,10 +269,17 @@ def eval_loop(checkpoint_dir: pathlib.Path, config: _config.TrainConfig | None =
                 
                 val_idx += 1
                 val_observation = move_to_device(val_observation, device)
-                sample_actions = model.sample_actions(device, val_observation)
-                
-                gt_actions = val_actions
-                action_masks = val_observation.action_masks
+                gt_actions = val_actions.to(device=device, dtype=torch.float32)
+                rtc_prefix_actions = get_rtc_validation_prefix(val_observation.action_index, gt_actions)
+                sample_actions = model.sample_actions(
+                    device,
+                    val_observation,
+                    rtc_prefix_actions=rtc_prefix_actions,
+                )
+                action_masks = combine_validation_action_masks(
+                    val_observation.action_masks,
+                    val_observation.action_loss_weights,
+                )
                 
                 # Get domain names from observation
                 domain_names = None
@@ -307,8 +316,6 @@ def eval_loop(checkpoint_dir: pathlib.Path, config: _config.TrainConfig | None =
     
     # Aggregate validation metrics
     aggregated_metrics = aggregate_validation_metrics(val_infos)
-    import pdb; pdb.set_trace()
-    
     elapsed_time = time.time() - start_time
     
     # Log results

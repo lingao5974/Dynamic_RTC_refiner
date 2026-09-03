@@ -28,9 +28,20 @@ DAIMON_ROBOT_DIM = DAIMON_ACTION_DIM
 
 FTP1_SINGLE_ARM_JOINT_DIM = 7
 FTP1_GRIPPER_HAND_SLOT_INDEX = 28
+DAIMON_MAX_ACTION_INDEX = 25
+DAIMON_RTC_FROZEN_FUTURE_STEPS = 2
 
-# Bump this whenever the raw Daimon fields or their FTP1 slot mapping changes.
-DAIMON_ACTION_LAYOUT_VERSION = "left_arm_v8_relative_joint_gripper_no_force"
+# Bump this whenever the raw fields, FTP1 slots, or relative-reference semantics change.
+DAIMON_ACTION_LAYOUT_VERSION = "left_arm_v13_indexed_relative_dit_state_rtc2_max25"
+
+
+def get_daimon_prediction_start(action_index: int) -> int:
+    """Return the first action step that an indexed request may replace."""
+    if not 0 <= action_index <= DAIMON_MAX_ACTION_INDEX:
+        raise ValueError(f"action_index must be in [0, {DAIMON_MAX_ACTION_INDEX}], got {action_index}")
+    if action_index == 0:
+        return 0
+    return action_index + DAIMON_RTC_FROZEN_FUTURE_STEPS
 
 
 def get_daimon_ftp1_layout_indices(

@@ -77,12 +77,21 @@ def compute_weighted_masked_loss(
     per_element_loss: torch.Tensor,
     action_masks: torch.Tensor | None = None,
     action_loss_weights: torch.Tensor | None = None,
+    *,
+    normalize_by_supervised_count_per_sample: bool = False,
 ) -> torch.Tensor:
     """Average valid element losses while applying optional per-element multipliers.
 
-    The denominator is the number of valid elements, not the sum of loss
-    multipliers. Thus a multiplier of 0.1 makes that element contribute exactly
-    one tenth as much as an otherwise equivalent element.
+    By default, the denominator is the number of valid elements, not the sum of
+    loss multipliers. Thus a multiplier of 0.1 makes that element contribute
+    exactly one tenth as much as an otherwise equivalent element.
+
+    When ``normalize_by_supervised_count_per_sample`` is enabled, zero-weight
+    elements are excluded from each sample's denominator before averaging the
+    samples. Positive weights remain absolute loss multipliers. This is
+    used by indexed suffix training so a late index is not implicitly downweighted
+    merely because it has fewer supervised action steps. Every sample must contain
+    at least one supervised element.
     """
     if action_masks is None:
         valid = torch.ones_like(per_element_loss)
@@ -95,6 +104,7 @@ def compute_weighted_masked_loss(
         valid = (action_masks > 0).to(device=per_element_loss.device, dtype=per_element_loss.dtype)
 
     weights = valid
+    supervised = valid
     if action_loss_weights is not None:
         if action_loss_weights.shape != per_element_loss.shape:
             raise ValueError(
@@ -105,6 +115,17 @@ def compute_weighted_masked_loss(
         if torch.any(loss_weights < 0):
             raise ValueError("action_loss_weights must be non-negative")
         weights = weights * loss_weights
+        supervised = valid * (loss_weights > 0).to(dtype=valid.dtype)
+
+    if normalize_by_supervised_count_per_sample:
+        if per_element_loss.ndim < 2:
+            raise ValueError("Per-sample normalization requires per_element_loss with a batch dimension")
+        reduce_dims = tuple(range(1, per_element_loss.ndim))
+        weighted_loss_sum = (per_element_loss * weights).sum(dim=reduce_dims)
+        supervised_count = supervised.sum(dim=reduce_dims)
+        if torch.any(supervised_count <= 0):
+            raise ValueError("Per-sample normalization requires at least one supervised element in every sample")
+        return (weighted_loss_sum / supervised_count).mean()
 
     return (per_element_loss * weights).sum() / valid.sum().clamp(min=1.0)
 

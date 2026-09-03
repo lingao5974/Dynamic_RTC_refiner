@@ -113,6 +113,35 @@ def _normalize_z_score(data, params, dtype=np.float32):
     # Convert to specified dtype after normalization
     return data.astype(dtype)
 
+
+def _invert_unnormalize_quantile(data, params, dtype=np.float32):
+    """Exactly invert ``_unnormalize_quantile`` without training-time clipping."""
+    if isinstance(params, str):
+        if params == 'ignore':
+            return np.asarray(data, dtype=dtype)
+        if params == 'image_norm':
+            return (np.asarray(data) / 255.0 * 2.0 - 1.0).astype(dtype)
+    data = _apply_input_preprocess(data, params)
+    q01, q99 = params['q01'], params['q99']
+    span = q99 - q01
+    if np.any(~np.isfinite(span)) or np.any(np.abs(span) < EPS):
+        raise ValueError("Cannot exactly invert quantile unnormalization with a zero/invalid q99-q01 span")
+    return ((data - q01) / span * 2.0 - 1.0).astype(dtype)
+
+
+def _invert_unnormalize_z_score(data, params, dtype=np.float32):
+    """Exactly invert ``_unnormalize_z_score`` without training-time clipping."""
+    if isinstance(params, str):
+        if params == 'ignore':
+            return np.asarray(data, dtype=dtype)
+        if params == 'image_norm':
+            return (np.asarray(data) / 255.0 * 2.0 - 1.0).astype(dtype)
+    data = _apply_input_preprocess(data, params)
+    mean, std = params['mean'], params['std']
+    if np.any(~np.isfinite(std)) or np.any(np.abs(std) < EPS):
+        raise ValueError("Cannot exactly invert z-score unnormalization with a zero/invalid std")
+    return ((data - mean) / std).astype(dtype)
+
 def _unnormalize_quantile(data, params):
     "Reference: LBM (https://arxiv.org/abs/2507.05331)"
     if isinstance(params, str):
@@ -468,7 +497,14 @@ def calculate_norm_stats(
     return norm_stats
 
 
-def apply_norm_stats(data, norm_stats, unnormalize=False, use_keys=None, dtype=np.float32):
+def apply_norm_stats(
+    data,
+    norm_stats,
+    unnormalize=False,
+    use_keys=None,
+    dtype=np.float32,
+    exact_inverse_of_unnormalize=False,
+):
     """
     A Function to apply the normalization statistics to the data.
     Input:
@@ -477,9 +513,13 @@ def apply_norm_stats(data, norm_stats, unnormalize=False, use_keys=None, dtype=n
         unnormalize: a boolean indicating whether to unnormalize the data.
         use_keys: a list of keys to apply the normalization statistics to.
         dtype: output dtype for normalized data, default is np.float32.
+        exact_inverse_of_unnormalize: invert this layer's unnormalization formula
+            exactly, without the clipping/epsilon used for ordinary training inputs.
     Output:
         data: a dictionary containing the normalized data.
     """ 
+    if unnormalize and exact_inverse_of_unnormalize:
+        raise ValueError("unnormalize and exact_inverse_of_unnormalize cannot both be true")
     data = copy.deepcopy(data)
     norm_time_dim = norm_stats['norm_time_dim']
     norm_type = norm_stats['norm_type']
@@ -558,6 +598,17 @@ def apply_norm_stats(data, norm_stats, unnormalize=False, use_keys=None, dtype=n
                         data_item = _unnormalize_z_score(data_item, params[key][stats_item_key])
                     else:
                         raise ValueError(f"Unknown normalization type: {norm_type}")
+                elif exact_inverse_of_unnormalize:
+                    if norm_type == 'quantile':
+                        data_item = _invert_unnormalize_quantile(
+                            data_item, params[key][stats_item_key], dtype=dtype
+                        )
+                    elif norm_type == 'zscore':
+                        data_item = _invert_unnormalize_z_score(
+                            data_item, params[key][stats_item_key], dtype=dtype
+                        )
+                    else:
+                        raise ValueError(f"Unknown normalization type: {norm_type}")
                 else:
                     if norm_type == 'quantile':
                         data_item = _normalize_quantile(data_item, params[key][stats_item_key], dtype=dtype)
@@ -577,6 +628,13 @@ def apply_norm_stats(data, norm_stats, unnormalize=False, use_keys=None, dtype=n
                     data_item = _unnormalize_quantile(data_item, params[key])
                 elif norm_type == 'zscore':
                     data_item = _unnormalize_z_score(data_item, params[key])
+                else:
+                    raise ValueError(f"Unknown normalization type: {norm_type}")
+            elif exact_inverse_of_unnormalize:
+                if norm_type == 'quantile':
+                    data_item = _invert_unnormalize_quantile(data_item, params[key], dtype=dtype)
+                elif norm_type == 'zscore':
+                    data_item = _invert_unnormalize_z_score(data_item, params[key], dtype=dtype)
                 else:
                     raise ValueError(f"Unknown normalization type: {norm_type}")
             else:

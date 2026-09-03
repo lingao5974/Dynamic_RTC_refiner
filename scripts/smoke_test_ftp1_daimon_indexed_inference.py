@@ -8,6 +8,7 @@ client machine that can access the LeRobot dataset and normalization assets.
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import pathlib
 import sys
@@ -25,13 +26,15 @@ for _path in (
     if _path_str not in sys.path:
         sys.path.insert(0, _path_str)
 
-from openpi_client.websocket_client_policy import WebsocketClientPolicy
+from openpi_client.websocket_client_policy import WebsocketClientPolicy  # noqa: E402
 
-from openpi.dataset_lerobot_daimon import DaimonLeRobotDataset
-from scripts.plot_daimon_raw_client_inference import _build_lerobot_indexed_observation
-from scripts.plot_daimon_raw_client_inference import _extract_server_actions
-from scripts.plot_daimon_raw_client_inference import _find_lerobot_episode_index
-from scripts.plot_daimon_raw_client_inference import _make_lerobot_dataset_config
+from openpi.daimon_action_layout import DAIMON_MAX_ACTION_INDEX  # noqa: E402
+from openpi.daimon_action_layout import DAIMON_RTC_FROZEN_FUTURE_STEPS  # noqa: E402
+from openpi.dataset_lerobot_daimon import DaimonLeRobotDataset  # noqa: E402
+from scripts.plot_daimon_raw_client_inference import _build_lerobot_indexed_observation  # noqa: E402
+from scripts.plot_daimon_raw_client_inference import _extract_server_actions  # noqa: E402
+from scripts.plot_daimon_raw_client_inference import _find_lerobot_episode_index  # noqa: E402
+from scripts.plot_daimon_raw_client_inference import _make_lerobot_dataset_config  # noqa: E402
 
 
 def _max_abs_delta(first: np.ndarray, second: np.ndarray) -> float:
@@ -60,6 +63,10 @@ def _validate_metadata(metadata: dict) -> tuple[int, int, int, str]:
     tactile_history_frames = int(metadata.get("tactile_history_frames", 0))
     if tactile_history_frames != 6:
         raise ValueError(f"Expected six tactile history frames, got {tactile_history_frames}")
+    if int(metadata.get("max_action_index", -1)) != DAIMON_MAX_ACTION_INDEX:
+        raise ValueError("Server does not advertise the max action index 25 contract")
+    if int(metadata.get("rtc_frozen_future_steps", -1)) != DAIMON_RTC_FROZEN_FUTURE_STEPS:
+        raise ValueError("Server does not advertise the two-frame RTC contract")
     single_arm_dim = int(metadata["single_arm_action_rep_dim"])
     reserved_dim = int(metadata["reserved_action_dim"])
     action_joint_rep = str(metadata["action_joint_rep"])
@@ -89,8 +96,12 @@ def main() -> None:
     indices = [int(index) for index in args.indices]
     if not indices or indices[0] != 0:
         raise ValueError(f"--indices must start at 0, got {indices}")
-    if len(set(indices)) != len(indices) or any(index < 0 or index >= 30 for index in indices):
-        raise ValueError(f"--indices must contain unique values in [0, 30), got {indices}")
+    if any(next_index <= index for index, next_index in itertools.pairwise(indices)) or any(
+        index < 0 or index > DAIMON_MAX_ACTION_INDEX for index in indices
+    ):
+        raise ValueError(
+            f"--indices must be strictly increasing values in [0, {DAIMON_MAX_ACTION_INDEX}], got {indices}"
+        )
 
     client = WebsocketClientPolicy(host=args.host, port=args.port)
     metadata = client.get_server_metadata()

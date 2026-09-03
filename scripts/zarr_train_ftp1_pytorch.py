@@ -52,7 +52,9 @@ from scripts.zarr_train_ftp1_utils import resolve_model_safetensors_path
 from scripts.zarr_train_ftp1_utils import save_ftp1_hpt_checkpoint
 from scripts.zarr_train_ftp1_validation_func import _build_first_batch_action_curve_images
 from scripts.zarr_train_ftp1_validation_func import aggregate_validation_metrics_across_ranks
+from scripts.zarr_train_ftp1_validation_func import combine_validation_action_masks
 from scripts.zarr_train_ftp1_validation_func import compute_validation_metrics
+from scripts.zarr_train_ftp1_validation_func import get_rtc_validation_prefix
 
 
 LOADED_PARAM_LR_SCALE = 0.1
@@ -67,6 +69,12 @@ def _get_epoch_progress(global_step: int, steps_per_epoch: int) -> tuple[int, in
     epoch, step_in_epoch = divmod(global_step, steps_per_epoch)
     completed_epoch_progress = (global_step + 1) / steps_per_epoch
     return epoch, step_in_epoch, completed_epoch_progress
+
+
+def _validate_direct_daimon_index_condition(*, uses_lerobot_dataset: bool, model_config) -> None:
+    """Prevent direct Daimon data from silently bypassing indexed suffix training."""
+    if uses_lerobot_dataset and not bool(getattr(model_config, "use_action_index_condition", False)):
+        raise ValueError("Direct Daimon LeRobot training requires model.use_action_index_condition=True")
 
 
 def _read_env_int(name: str, default: int) -> int:
@@ -309,6 +317,21 @@ def train_loop(config: _config.TrainConfig):
     这里集中处理单卡/DDP、torch.compile、断点恢复、部分权重加载、按 domain 统计日志、
     验证集评估和 profiler trace 等训练期功能。
     """
+    # Resolve and validate the data/model contract before initializing DDP/WandB or
+    # touching checkpoints. A bad direct-Daimon config must fail without side effects,
+    # especially when --overwrite is set.
+    data_config = config.data.create(config.assets_dirs, config.model)
+    uses_zarr_dataset = bool(getattr(data_config, "dataset_config_path", ""))
+    uses_lerobot_dataset = bool(getattr(data_config, "lerobot_data_dir", "")) or bool(
+        getattr(data_config, "data_dirs", [])
+    )
+    if not (uses_zarr_dataset or uses_lerobot_dataset):
+        raise ValueError("FTP1 training requires either dataset_config_path (zarr) or lerobot_data_dir.")
+    _validate_direct_daimon_index_condition(
+        uses_lerobot_dataset=uses_lerobot_dataset,
+        model_config=config.model,
+    )
+
     use_ddp, local_rank, device = setup_ddp()
     is_main = (not use_ddp) or (dist.get_rank() == 0)
     world_size = torch.distributed.get_world_size() if use_ddp else 1
@@ -392,13 +415,6 @@ def train_loop(config: _config.TrainConfig):
                 logging.info(f"Wandb initialized successfully. Run ID: {wandb.run.id}, URL: {wandb.run.url}")
             else:
                 logging.warning("Wandb run is None after initialization!")
-
-    # Create data loader
-    data_config = config.data.create(config.assets_dirs, config.model)
-    uses_zarr_dataset = bool(getattr(data_config, "dataset_config_path", ""))
-    uses_lerobot_dataset = bool(getattr(data_config, "lerobot_data_dir", "")) or bool(getattr(data_config, "data_dirs", []))
-    if not (uses_zarr_dataset or uses_lerobot_dataset):
-        raise ValueError("FTP1 training requires either dataset_config_path (zarr) or lerobot_data_dir.")
 
     # Assert norm folder params match current config (must have run compute_norm_stats with same params)
     norm_snapshot_path = config.assets_dirs / data_config.repo_id / "norm_params_snapshot.json"
@@ -1132,9 +1148,20 @@ def train_loop(config: _config.TrainConfig):
 
                                     val_idx += 1
                                     val_observation = move_to_device(val_observation, device)
-                                    sample_actions = model_for_inference.sample_actions(device, val_observation)
-                                    gt_actions = val_actions
-                                    action_masks = val_observation.action_masks
+                                    gt_actions = val_actions.to(device=device, dtype=torch.float32)
+                                    rtc_prefix_actions = get_rtc_validation_prefix(
+                                        val_observation.action_index,
+                                        gt_actions,
+                                    )
+                                    sample_actions = model_for_inference.sample_actions(
+                                        device,
+                                        val_observation,
+                                        rtc_prefix_actions=rtc_prefix_actions,
+                                    )
+                                    action_masks = combine_validation_action_masks(
+                                        val_observation.action_masks,
+                                        val_observation.action_loss_weights,
+                                    )
 
                                     # Get domain names from observation
                                     # With domain_batch_split=True, all samples in a batch are from the same domain

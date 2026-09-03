@@ -16,10 +16,12 @@ from tqdm import tqdm
 from openpi.daimon_action_layout import DAIMON_ARM_JOINT_DIM
 from openpi.daimon_action_layout import DAIMON_ACTION_COLUMNS
 from openpi.daimon_action_layout import DAIMON_ACTION_DIM
+from openpi.daimon_action_layout import DAIMON_MAX_ACTION_INDEX
 from openpi.daimon_action_layout import DAIMON_STATE_COLUMNS
 from openpi.daimon_action_layout import DAIMON_STATE_DIM
 from openpi.daimon_action_layout import FTP1_SINGLE_ARM_JOINT_DIM
 from openpi.daimon_action_layout import get_daimon_ftp1_layout_indices
+from openpi.daimon_action_layout import get_daimon_prediction_start
 from openpi.ftp1_action_groups import count_action_group_presence
 from openpi.ftp1_action_groups import get_action_group_stats_path
 from openpi.ftp1_action_groups import get_ftp1_action_group_slices
@@ -579,6 +581,12 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         self.action_horizon = int(action_horizon)
         if self.action_horizon != 30:
             raise ValueError(f"Daimon indexed VTLA requires action_horizon=30, got {self.action_horizon}")
+        self.action_joint_rep = str(getattr(data_config, "action_joint_rep", "relative"))
+        if self.action_joint_rep != "relative":
+            raise ValueError(
+                "Daimon indexed VTLA v13 requires action_joint_rep='relative' for all joints and gripper, "
+                f"got {self.action_joint_rep!r}"
+            )
         self.dataset_dirs = _resolve_dataset_dirs(data_config)
         self.dataset_dir = self.dataset_dirs[0]
         self.assets_dir = str(Path(data_config.assets_dirs) / data_config.repo_id)
@@ -954,14 +962,16 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         mask[:, gripper_indices[0]] = 1.0
         return mapped, mask
 
-    def _make_action_loss_weights(self, action_mask: np.ndarray, action_index: int) -> np.ndarray:
-        """Weight valid steps before ``action_index`` by 0.5 and the rest by 1.0."""
+    def _make_action_loss_weights(self, action_mask: np.ndarray, first_supervised_step: int) -> np.ndarray:
+        """Mask steps before ``first_supervised_step`` and supervise only the suffix."""
         weights = np.asarray(action_mask, dtype=np.float32).copy()
         if weights.ndim != 2:
             raise ValueError(f"action_mask must have shape (T,D), got {weights.shape}")
-        if not 0 <= action_index < weights.shape[0]:
-            raise ValueError(f"action_index must be in [0, {weights.shape[0]}), got {action_index}")
-        weights[:action_index] *= 0.5
+        if not 0 <= first_supervised_step <= weights.shape[0]:
+            raise ValueError(
+                f"first_supervised_step must be in [0, {weights.shape[0]}], got {first_supervised_step}"
+            )
+        weights[:first_supervised_step] = 0.0
         return weights
 
     def _raw_state_at(self, episode: dict, frame_idx_30hz: int) -> np.ndarray:
@@ -973,19 +983,10 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         return episode["robot_actions"][frame_idx_30hz].astype(np.float32)
 
     def _convert_actions_to_configured_joint_rep(self, raw_state: np.ndarray, raw_actions: np.ndarray) -> np.ndarray:
-        """按 action_joint_rep 把 daimon 7 维有效 action 转成训练目标。
-
-        顺序是 joint_1..joint_6 + gripper。
-        这里在映射到 FTP1 大 action layout 之前处理：
-        - abs：保持 LeRobot action 原值；
-        - relative：joint + gripper 这 7 维使用相对当前 state 的 delta；
-        - mix：仅 6 个机械臂 joint 使用 delta，gripper 保持绝对。
-        """
+        """将 joint_1..joint_6 + gripper 全部表示为相对当前 indexed state 的 delta。"""
         rep = str(getattr(self.data_config, "action_joint_rep", "relative"))
-        if rep == "abs":
-            return raw_actions
-        if rep not in {"relative", "mix"}:
-            raise ValueError(f"Unsupported action_joint_rep for daimon: {rep!r}")
+        if rep != "relative":
+            raise ValueError(f"Daimon indexed VTLA v13 requires action_joint_rep='relative', got {rep!r}")
 
         actions = np.asarray(raw_actions, dtype=np.float32).copy()
         state = np.asarray(raw_state, dtype=np.float32)
@@ -996,17 +997,14 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
                 f"got state={state.shape}, actions={actions.shape}"
             )
 
-        if rep == "relative":
-            actions[..., :DAIMON_STATE_DIM] -= state
-        else:
-            actions[..., :DAIMON_ARM_JOINT_DIM] -= state[:DAIMON_ARM_JOINT_DIM]
+        actions[..., :DAIMON_STATE_DIM] -= state
         return actions
 
     def __len__(self) -> int:
         return self.total_len
 
     def __getitem__(self, idx: SupportsIndex) -> dict:
-        return self.get_indexed_sample(idx, int(np.random.randint(0, self.action_horizon)))
+        return self.get_indexed_sample(idx, int(np.random.randint(0, DAIMON_MAX_ACTION_INDEX + 1)))
 
     def get_indexed_sample(self, idx: SupportsIndex, action_index: int) -> dict:
         """返回一个 FTP1 训练样本。
@@ -1017,22 +1015,23 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         - tactile_function_area: 每个触觉 token 的位置编号，daimon 左/右分别用 0/1；
         - state: 当前 7 维 robot state 映射后的 FTP1 大布局；
         - actions: 未来 action_horizon 个 30Hz 动作，同样映射到 FTP1 大布局；
-        - action_mask: 标出 actions 中哪些维度是真实监督，未使用槽位不参与 loss。
-        - action_loss_weight: index 前的有效槽位为 0.5，index 起为 1，无效槽位为 0。
+        - action_mask: 只表示布局中的有效维度；
+        - action_loss_weight: 冷启动全量监督，续推时仅 index+2 起的 action 参与训练。
         """
         idx = int(idx)
-        episode_idx, frame_idx = self._global_to_episode_frame(idx)
-        episode = self._load_episode(episode_idx)
-        info = self.episode_infos[episode_idx]
-
         if isinstance(action_index, (bool, np.bool_)) or not isinstance(action_index, (int, np.integer)):
             raise TypeError(f"action_index must be an integer, got {type(action_index).__name__}")
         action_index = int(action_index)
-        if not 0 <= action_index < self.action_horizon:
-            raise ValueError(f"action_index must be in [0, {self.action_horizon}), got {action_index}")
+        if not 0 <= action_index <= DAIMON_MAX_ACTION_INDEX:
+            raise ValueError(f"action_index must be in [0, {DAIMON_MAX_ACTION_INDEX}], got {action_index}")
+
+        episode_idx, frame_idx = self._global_to_episode_frame(idx)
+        episode = self._load_episode(episode_idx)
+        info = self.episode_infos[episode_idx]
         indexed_frame_idx = min(frame_idx + action_index, info.length_30hz - 1)
         initial_raw_state = self._raw_state_at(episode, frame_idx)
         indexed_raw_state = self._raw_state_at(episode, indexed_frame_idx)
+        initial_state, _ = self._map_state_to_ftp1_layout(initial_raw_state)
         state, _ = self._map_state_to_ftp1_layout(indexed_raw_state)
 
         # actions 是未来 action_horizon 个 30Hz 步。episode 尾部不够长时，用最后一帧
@@ -1040,9 +1039,15 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         action_indices = np.arange(frame_idx, frame_idx + self.action_horizon, dtype=np.int64)
         action_indices = np.clip(action_indices, 0, info.length_30hz - 1)
         raw_actions = np.stack([self._raw_action_at(episode, int(i)) for i in action_indices], axis=0)
-        raw_actions = self._convert_actions_to_configured_joint_rep(initial_raw_state, raw_actions)
+        # Relative actions must use the same current state exposed to the model.
+        # In particular, an index-d sample is expressed relative to frame_idx + d,
+        # not relative to the fixed chunk-start state at frame_idx.
+        raw_actions = self._convert_actions_to_configured_joint_rep(indexed_raw_state, raw_actions)
         actions, action_mask = self._map_action_to_ftp1_layout(raw_actions)
-        action_loss_weight = self._make_action_loss_weights(action_mask, action_index)
+        action_loss_weight = self._make_action_loss_weights(
+            action_mask,
+            get_daimon_prediction_start(action_index),
+        )
 
         left_tactile = self._read_tactile_history(
             episode, "left_defm", indexed_frame_idx, info.left_tactile_len
@@ -1093,6 +1098,10 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             },
             "state": state,
             "state_mask": np.ones(state.shape[:-1], dtype=np.bool_),
+            # DiT-side chunk-start state. This remains fixed at index=0 while
+            # ``state`` above is refreshed at the sampled action_index.
+            "chunk_start_state": initial_state,
+            "chunk_start_state_mask": np.ones(initial_state.shape[:-1], dtype=np.bool_),
             "actions": actions,
             "action_mask": action_mask,
             "action_loss_weight": action_loss_weight,
@@ -1105,7 +1114,14 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             # 会临时跳过归一化，直接使用原始数据。
             if self.norm_stats is None:
                 raise ValueError("daimon norm stats not found. Please run load_norm_stats() first.")
+            normalized_initial_state = apply_norm_stats(
+                {"state": initial_state.copy()},
+                self.norm_stats,
+                unnormalize=False,
+                use_keys=["state"],
+            )["state"]
             sample = apply_norm_stats(sample, self.norm_stats, unnormalize=False)
+            sample["chunk_start_state"] = normalized_initial_state
         return sample
 
     def set_sample_ratio(self, sample_ratio: float) -> None:
@@ -1236,25 +1252,26 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             episode = cached_episode
             info = self.episode_infos[episode_idx]
 
-            initial_raw_state = self._raw_state_at(episode, frame_idx)
-            # State depends on action_index, so normalization must use the exact
-            # categorical marginal instead of coupling index to global_idx. This
-            # materialized fallback is used for quantiles/per-time stats; the normal
-            # zscore+t0 path performs the same accumulation in streaming form.
-            for norm_action_index in range(self.action_horizon):
-                indexed_frame_idx = min(frame_idx + norm_action_index, info.length_30hz - 1)
-                indexed_raw_state = self._raw_state_at(episode, indexed_frame_idx)
-                state, _ = self._map_state_to_ftp1_layout(indexed_raw_state)
-                pending_states.append(state)
-
             action_indices = np.arange(frame_idx, frame_idx + self.action_horizon, dtype=np.int64)
             action_indices = np.clip(action_indices, 0, info.length_30hz - 1)
             raw_actions = np.stack([self._raw_action_at(episode, int(i)) for i in action_indices], axis=0)
-            raw_actions = self._convert_actions_to_configured_joint_rep(initial_raw_state, raw_actions)
-            actions, action_mask = self._map_action_to_ftp1_layout(raw_actions)
 
-            pending_actions.append(actions)
-            pending_action_masks.append(action_mask)
+            # Both state and relative actions depend on action_index. Accumulate
+            # their exact joint categorical marginal: each indexed sample keeps the
+            # fixed absolute action timeline but subtracts its own current state.
+            for norm_action_index in range(min(DAIMON_MAX_ACTION_INDEX + 1, self.action_horizon)):
+                indexed_frame_idx = min(frame_idx + norm_action_index, info.length_30hz - 1)
+                indexed_raw_state = self._raw_state_at(episode, indexed_frame_idx)
+                state, _ = self._map_state_to_ftp1_layout(indexed_raw_state)
+                represented_actions = self._convert_actions_to_configured_joint_rep(indexed_raw_state, raw_actions)
+                actions, action_mask = self._map_action_to_ftp1_layout(represented_actions)
+                action_mask = self._make_action_loss_weights(
+                    action_mask,
+                    min(get_daimon_prediction_start(norm_action_index), self.action_horizon),
+                )
+                pending_states.append(state)
+                pending_actions.append(actions)
+                pending_action_masks.append(action_mask)
             if len(pending_actions) >= batch_size:
                 data_cache_state.append(torch.from_numpy(np.stack(pending_states, axis=0)))
                 data_cache_action.append(torch.from_numpy(np.stack(pending_actions, axis=0)))
@@ -1339,15 +1356,13 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             episode = cached_episode
             info = self.episode_infos[episode_idx]
 
-            initial_raw_state = self._raw_state_at(episode, frame_idx)
             action_indices = np.arange(frame_idx, frame_idx + self.action_horizon, dtype=np.int64)
             action_indices = np.clip(action_indices, 0, info.length_30hz - 1)
             raw_actions = np.stack([self._raw_action_at(episode, int(i)) for i in action_indices], axis=0)
-            represented_actions = self._convert_actions_to_configured_joint_rep(initial_raw_state, raw_actions)
-            actions, action_mask = self._map_action_to_ftp1_layout(represented_actions)
 
             indexed_frames = np.clip(
-                frame_idx + np.arange(self.action_horizon, dtype=np.int64),
+                frame_idx
+                + np.arange(min(DAIMON_MAX_ACTION_INDEX + 1, self.action_horizon), dtype=np.int64),
                 0,
                 info.length_30hz - 1,
             )
@@ -1357,7 +1372,14 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             )
             mapped_states, _ = self._map_state_to_ftp1_layout(indexed_states)
             state_accumulator.update(mapped_states[..., norm_dim])
-            action_accumulator.update(actions[..., norm_dim], action_mask[..., norm_dim])
+            for norm_action_index, indexed_raw_state in enumerate(indexed_states):
+                represented_actions = self._convert_actions_to_configured_joint_rep(indexed_raw_state, raw_actions)
+                actions, action_mask = self._map_action_to_ftp1_layout(represented_actions)
+                action_mask = self._make_action_loss_weights(
+                    action_mask,
+                    min(get_daimon_prediction_start(norm_action_index), self.action_horizon),
+                )
+                action_accumulator.update(actions[..., norm_dim], action_mask[..., norm_dim])
 
         tactile_params = {"left_left_defm": "image_norm", "left_right_defm": "image_norm"}
         tactile_norm_dim = {"left_left_defm": [0, 1, 2], "left_right_defm": [0, 1, 2]}

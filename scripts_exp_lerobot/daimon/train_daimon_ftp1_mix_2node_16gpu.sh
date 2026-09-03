@@ -121,8 +121,9 @@ overwrite="${OVERWRITE:-false}"
 freeze_vlm="${FREEZE_VLM:-false}"
 enable_file_log="${ENABLE_FILE_LOG:-true}"
 allow_random_init="${ALLOW_RANDOM_INIT:-false}"
-# Initialization must be explicit. Old Daimon checkpoints can have incompatible
-# indexed action/state semantics even when tensor shapes still happen to match.
+allow_daimon_layout_migration="${ALLOW_DAIMON_LAYOUT_MIGRATION:-true}"
+# The default legacy checkpoint is used only through guarded layout migration;
+# its optimizer and normalization state are not restored.
 default_pytorch_weight_path="/workspace/mnt/lingao/code/checkpoints/ftp_0831/ftp1/daimon_ftp1_lerobot_relative_no_force_v2/120000"
 pytorch_weight_path="${PYTORCH_WEIGHT_PATH-${default_pytorch_weight_path}}"
 
@@ -292,7 +293,7 @@ if [ "${resume}" = "true" ] && [ -n "${pytorch_weight_path}" ]; then
 fi
 
 if [ "${resume}" != "true" ] && [ -z "${pytorch_weight_path}" ] && [ "${allow_random_init}" != "true" ]; then
-  echo "Fresh two-node training requires an explicit compatible PYTORCH_WEIGHT_PATH." >&2
+  echo "Fresh two-node training requires a PYTORCH_WEIGHT_PATH initialization source." >&2
   echo "Set ALLOW_RANDOM_INIT=true only when training the entire model from random initialization is intentional." >&2
   exit 1
 fi
@@ -417,6 +418,12 @@ if [ "${freeze_vlm}" = "true" ]; then
   TRAIN_ARGS+=(--freeze_vlm_branch)
 else
   TRAIN_ARGS+=(--no-freeze_vlm_branch)
+fi
+
+if [ "${allow_daimon_layout_migration}" = "true" ]; then
+  TRAIN_ARGS+=(--allow_daimon_layout_migration)
+else
+  TRAIN_ARGS+=(--no-allow_daimon_layout_migration)
 fi
 
 if [ -n "${pytorch_weight_path}" ]; then

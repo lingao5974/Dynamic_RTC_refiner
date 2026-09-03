@@ -255,12 +255,20 @@ def _ensure_tactile_input_config(base_dataset, tactile_input_config: str, *, use
         )
 
 
-def _validate_daimon_initialization_checkpoint_layout(checkpoint_path: str | None) -> None:
-    """Reject a direct Daimon initialization checkpoint with stale action semantics."""
+def _validate_daimon_initialization_checkpoint_layout(
+    checkpoint_path: str | None,
+    *,
+    allow_layout_migration: bool = False,
+) -> bool:
+    """Validate a Daimon initialization checkpoint and report whether migration is needed.
+
+    A migration checkpoint is only a source of matching model tensors. It is not a resume
+    checkpoint, and its normalization snapshot is never installed into the new run.
+    """
     if checkpoint_path is None or not checkpoint_path.strip():
-        return
+        return False
     if os.path.basename(os.path.normpath(checkpoint_path)) in {"pi0", "pi05"}:
-        return
+        return False
 
     model_path = resolve_model_safetensors_path(checkpoint_path)
     snapshot_path = model_path.parent / "normalization" / "norm_params_snapshot.json"
@@ -274,10 +282,24 @@ def _validate_daimon_initialization_checkpoint_layout(checkpoint_path: str | Non
         snapshot = json.load(f)
     saved_version = snapshot.get("daimon_action_layout_version")
     if saved_version != DAIMON_ACTION_LAYOUT_VERSION:
+        if allow_layout_migration:
+            logging.warning(
+                "Daimon action-layout migration enabled: code=%r, checkpoint=%r, path=%s. "
+                "Only tensors matching by exact name and shape will be reused; all other "
+                "model tensors keep their current initialization. Checkpoint normalization "
+                "and optimizer state will not be loaded.",
+                DAIMON_ACTION_LAYOUT_VERSION,
+                saved_version,
+                snapshot_path,
+            )
+            return True
         raise ValueError(
             "Daimon initialization checkpoint action layout mismatch: "
-            f"code={DAIMON_ACTION_LAYOUT_VERSION!r}, checkpoint={saved_version!r}, path={snapshot_path}"
+            f"code={DAIMON_ACTION_LAYOUT_VERSION!r}, checkpoint={saved_version!r}, path={snapshot_path}. "
+            "Set allow_daimon_layout_migration=True only for a fresh run to reuse exact "
+            "name+shape matches while leaving incompatible tensors initialized by the current model."
         )
+    return False
 
 
 def _read_env_int(name: str, default: int) -> int:
@@ -534,8 +556,12 @@ def train_loop(config: _config.TrainConfig):
         uses_lerobot_dataset=uses_lerobot_dataset,
         model_config=config.model,
     )
+    daimon_layout_migration = False
     if uses_lerobot_dataset:
-        _validate_daimon_initialization_checkpoint_layout(config.pytorch_weight_path)
+        daimon_layout_migration = _validate_daimon_initialization_checkpoint_layout(
+            config.pytorch_weight_path,
+            allow_layout_migration=bool(getattr(config, "allow_daimon_layout_migration", False)),
+        )
 
     use_ddp, local_rank, device = setup_ddp()
     is_main = (not use_ddp) or (dist.get_rank() == 0)
@@ -741,6 +767,11 @@ def train_loop(config: _config.TrainConfig):
         raise ValueError("Please set pytorch_weight_path to None when resuming training (resume=True).")
     if config.reduce_loaded_params_lr_warmup_only and config.load_optimizer_from_weight_path:
         raise ValueError("reduce_loaded_params_lr_warmup_only is incompatible with load_optimizer_from_weight_path.")
+    if daimon_layout_migration and config.load_optimizer_from_weight_path:
+        raise ValueError(
+            "Daimon layout migration cannot load the legacy optimizer state. "
+            "Set load_optimizer_from_weight_path=False."
+        )
 
     loaded_param_names: set[str] = set()
     if config.reduce_loaded_params_lr_warmup_only and config.pytorch_weight_path is None:
@@ -779,7 +810,7 @@ def train_loop(config: _config.TrainConfig):
                 device=device,
                 model=model,
                 load_hpt_tokenizers_strict=False,
-                allow_partial_load=config.allow_partial_load,
+                allow_partial_load=config.allow_partial_load or daimon_layout_migration,
             )
             logging.info(f"Loaded PyTorch weights/tokenizers from checkpoint: {loaded_ckpt_dir}")
 

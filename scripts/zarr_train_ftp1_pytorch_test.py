@@ -163,14 +163,19 @@ def test_daimon_initialization_checkpoint_requires_current_layout(tmp_path) -> N
 
     with pytest.raises(ValueError, match="no action-layout metadata"):
         _validate_daimon_initialization_checkpoint_layout(str(checkpoint_dir))
+    with pytest.raises(ValueError, match="no action-layout metadata"):
+        _validate_daimon_initialization_checkpoint_layout(str(checkpoint_dir), allow_layout_migration=True)
 
     snapshot_path = normalization_dir / "norm_params_snapshot.json"
     snapshot_path.write_text(json.dumps({"daimon_action_layout_version": "stale"}))
     with pytest.raises(ValueError, match="action layout mismatch"):
         _validate_daimon_initialization_checkpoint_layout(str(checkpoint_dir))
+    assert _validate_daimon_initialization_checkpoint_layout(
+        str(checkpoint_dir), allow_layout_migration=True
+    )
 
     snapshot_path.write_text(json.dumps({"daimon_action_layout_version": DAIMON_ACTION_LAYOUT_VERSION}))
-    _validate_daimon_initialization_checkpoint_layout(str(checkpoint_dir))
+    assert not _validate_daimon_initialization_checkpoint_layout(str(checkpoint_dir))
 
 
 def test_distributed_timeout_validation(monkeypatch: pytest.MonkeyPatch) -> None:

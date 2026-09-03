@@ -487,6 +487,12 @@ class TrainConfig:
     # mismatched or missing keys are silently skipped. Default off (normal strict=False loading).
     allow_partial_load: bool = False
 
+    # Allow a stale Daimon action-layout checkpoint to be used only as an initialization
+    # source. In this mode model tensors are restored by exact name+shape matches, while
+    # new or shape-incompatible tensors keep the current model's initialization. This is
+    # never applied to resume checkpoints or normalization statistics.
+    allow_daimon_layout_migration: bool = False
+
     # If true, parameters restored from pytorch_weight_path use reduced LR during warmup only.
     # After warmup, all parameter groups use the same LR schedule.
     reduce_loaded_params_lr_warmup_only: bool = False

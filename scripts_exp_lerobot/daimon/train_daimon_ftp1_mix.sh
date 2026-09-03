@@ -86,6 +86,7 @@ resume="${RESUME:-false}"
 overwrite="${OVERWRITE:-false}"
 freeze_vlm="${FREEZE_VLM:-false}"
 enable_file_log="${ENABLE_FILE_LOG:-true}"
+allow_daimon_layout_migration="${ALLOW_DAIMON_LAYOUT_MIGRATION:-true}"
 default_pytorch_weight_path="/workspace/mnt/lingao/code/checkpoints/ftp_0831/ftp1/daimon_ftp1_lerobot_relative_no_force_v2/120000"
 if [ "${resume}" = "true" ] && [ -z "${PYTORCH_WEIGHT_PATH+x}" ]; then
   # Resume restores this experiment's model/optimizer/global_step. Do not also
@@ -342,6 +343,12 @@ if [ "${freeze_vlm}" = "true" ]; then
   TRAIN_ARGS+=(--freeze_vlm_branch)
 else
   TRAIN_ARGS+=(--no-freeze_vlm_branch)
+fi
+
+if [ "${allow_daimon_layout_migration}" = "true" ]; then
+  TRAIN_ARGS+=(--allow_daimon_layout_migration)
+else
+  TRAIN_ARGS+=(--no-allow_daimon_layout_migration)
 fi
 
 if [ -n "${pytorch_weight_path}" ]; then

@@ -1159,11 +1159,20 @@ class FTP1HptTactileEncoder(nn.Module):
         # Load all tokenizers
         for tokenizer_key, tokenizer in self.tokenizers.items():
             tokenizer_path = checkpoint_dir / f"{tokenizer_key}.safetensors"
-            if tokenizer_path.exists():
+            tokenizer_path_matches = tokenizer_path.exists() and (
+                strict or self._tokenizer_checkpoint_matches_current_shapes(tokenizer, tokenizer_path)
+            )
+            if tokenizer_path_matches:
                 safetensors.torch.load_model(tokenizer, tokenizer_path)
                 loaded_count += 1
                 loaded_tokenizer_keys.append(tokenizer_key)
             else:
+                if tokenizer_path.exists():
+                    logging.warning(
+                        "Skipping incompatible tokenizer checkpoint %s during partial load; "
+                        "current tokenizer parameters keep their initialization",
+                        tokenizer_path,
+                    )
                 legacy_tokenizer_path = self._try_load_history_tokenizer_checkpoint(
                     checkpoint_dir,
                     tokenizer_key,
@@ -1191,23 +1200,35 @@ class FTP1HptTactileEncoder(nn.Module):
             shared_chunk_path = checkpoint_dir / "shared_image_chunk_encoder.safetensors"
             if shared_chunk_path.exists():
                 if self.shared_image_chunk_encoder is not None:
-                    missing, unexpected = safetensors.torch.load_model(
-                        self.shared_image_chunk_encoder,
-                        shared_chunk_path,
-                        strict=not self.temporal_fusion,
+                    shared_chunk_compatible = strict or self._tokenizer_checkpoint_matches_current_shapes(
+                        self.shared_image_chunk_encoder, shared_chunk_path
                     )
-                    if self.temporal_fusion:
-                        missing_temporal = _validate_temporal_shared_checkpoint(
-                            self.shared_image_chunk_encoder,
-                            missing,
-                            unexpected,
+                    if not shared_chunk_compatible:
+                        logging.warning(
+                            "Skipping incompatible shared_image_chunk_encoder checkpoint %s during partial load; "
+                            "matching tensors may already have been restored from model.safetensors",
+                            shared_chunk_path,
                         )
-                        if missing_temporal:
-                            logging.warning(
-                                "Initialized temporal tactile layers because the checkpoint predates them: %s",
-                                missing_temporal,
+                    else:
+                        missing, unexpected = safetensors.torch.load_model(
+                            self.shared_image_chunk_encoder,
+                            shared_chunk_path,
+                            strict=not self.temporal_fusion,
+                        )
+                        if self.temporal_fusion:
+                            missing_temporal = _validate_temporal_shared_checkpoint(
+                                self.shared_image_chunk_encoder,
+                                missing,
+                                unexpected,
                             )
-                    logging.info("Loaded shared_image_chunk_encoder checkpoint (includes shared_chunk and image_proj)")                    
+                            if missing_temporal:
+                                logging.warning(
+                                    "Initialized temporal tactile layers because the checkpoint predates them: %s",
+                                    missing_temporal,
+                                )
+                        logging.info(
+                            "Loaded shared_image_chunk_encoder checkpoint (includes shared_chunk and image_proj)"
+                        )
                     # Re-apply frozen_shared_chunk setting after loading weights
                     # This ensures that requires_grad is correctly set even if the checkpoint was saved with different settings
                     if self.tokenizer_config.frozen_shared_chunk:

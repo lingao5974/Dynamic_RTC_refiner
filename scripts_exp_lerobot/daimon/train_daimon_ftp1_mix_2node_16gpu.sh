@@ -92,12 +92,14 @@ node_rank="${RANK:-${NODE_RANK:-0}}"
 master_addr="${MASTER_ADDR:-127.0.0.1}"
 master_port="${MASTER_PORT:-29500}"
 rdzv_timeout="${RDZV_TIMEOUT:-3600}"
+distributed_timeout="${TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-${rdzv_timeout}}"
 export OPENPI_DATA_HOME="${OPENPI_DATA_HOME:-/workspace/mnt/lingao/code/checkpoints/openpi}"
 export CUDA_VISIBLE_DEVICES="${cuda_visible_devices}"
 export JAX_PLATFORMS="${JAX_PLATFORMS:-cpu}"
 export XLA_PYTHON_CLIENT_PREALLOCATE="${XLA_PYTHON_CLIENT_PREALLOCATE:-false}"
 export HYDRA_FULL_ERROR=1
 export PYTHONPATH="${REPO_ROOT}/src:${REPO_ROOT}/packages/openpi-client/src:${PYTHONPATH:-}"
+export TORCH_DISTRIBUTED_TIMEOUT_SECONDS="${distributed_timeout}"
 
 batch_size="${BATCH_SIZE:-384}"
 num_train_steps="${NUM_TRAIN_STEPS:-80000}"
@@ -112,23 +114,16 @@ lerobot_video_backend="${LEROBOT_VIDEO_BACKEND:-pyav}"
 use_episode_batch_sampler="${USE_EPISODE_BATCH_SAMPLER:-false}"
 num_workers="${NUM_WORKERS:-8}"
 val_num_workers="${VAL_NUM_WORKERS:-0}"
-episode_batch_sampler_group_by="${EPISODE_BATCH_SAMPLER_GROUP_BY:-dataset}"
-episode_batch_sampler_group_alpha="${EPISODE_BATCH_SAMPLER_GROUP_ALPHA:-1.0}"
 use_torch_compile="${USE_TORCH_COMPILE:-false}"
 use_wandb="${USE_WANDB:-false}"
 resume="${RESUME:-false}"
 overwrite="${OVERWRITE:-false}"
 freeze_vlm="${FREEZE_VLM:-false}"
 enable_file_log="${ENABLE_FILE_LOG:-true}"
-default_pytorch_weight_path="/workspace/mnt/lingao/code/checkpoints/ftp_realtime_base/ftp1/daimon_ftp1_lerobot_relative_no_force_v1/40000"
-if [ "${resume}" = "true" ] && [ -z "${PYTORCH_WEIGHT_PATH+x}" ]; then
-  # Resume restores this experiment's model/optimizer/global_step. Do not also
-  # inject the default initialization checkpoint.
-  pytorch_weight_path=""
-else
-  # The "-" form preserves an explicitly empty PYTORCH_WEIGHT_PATH.
-  pytorch_weight_path="${PYTORCH_WEIGHT_PATH-${default_pytorch_weight_path}}"
-fi
+allow_random_init="${ALLOW_RANDOM_INIT:-false}"
+# Initialization must be explicit. Old Daimon checkpoints can have incompatible
+# indexed action/state semantics even when tensor shapes still happen to match.
+pytorch_weight_path="${PYTORCH_WEIGHT_PATH:-}"
 
 trim_spaces() {
   local value="$1"
@@ -207,8 +202,32 @@ case "${rdzv_timeout}" in
     ;;
 esac
 
+case "${distributed_timeout}" in
+  ''|*[!0-9]*)
+    echo "TORCH_DISTRIBUTED_TIMEOUT_SECONDS must be a positive integer, got: ${distributed_timeout}" >&2
+    exit 1
+    ;;
+esac
+
+case "${master_port}" in
+  ''|*[!0-9]*)
+    echo "MASTER_PORT must be an integer in [1, 65535], got: ${master_port}" >&2
+    exit 1
+    ;;
+esac
+
 if [ "${rdzv_timeout}" -lt 1 ]; then
   echo "RDZV_TIMEOUT must be >= 1, got: ${rdzv_timeout}" >&2
+  exit 1
+fi
+
+if [ "${distributed_timeout}" -lt 1 ]; then
+  echo "TORCH_DISTRIBUTED_TIMEOUT_SECONDS must be >= 1, got: ${distributed_timeout}" >&2
+  exit 1
+fi
+
+if [ "${master_port}" -lt 1 ] || [ "${master_port}" -gt 65535 ]; then
+  echo "MASTER_PORT must be in [1, 65535], got: ${master_port}" >&2
   exit 1
 fi
 
@@ -227,9 +246,14 @@ if [ "${nnodes}" -gt 1 ] && [ -z "${master_addr}" ]; then
   exit 1
 fi
 
-if [ "${nnodes}" -gt 1 ] && [[ "${master_addr}" =~ ^(127\\.0\\.0\\.1|localhost)$ ]]; then
-  echo "WARNING: MASTER_ADDR=${master_addr} is loopback and cannot connect different machines." >&2
-  echo "Set MASTER_ADDR to the rank-0 node's reachable IP for a real multi-node job." >&2
+if [ "${nnodes}" -gt 1 ]; then
+  case "${master_addr}" in
+    127.0.0.1|localhost|::1|0.0.0.0)
+      echo "MASTER_ADDR=${master_addr} is not a worker-reachable rank-0 address." >&2
+      echo "Set MASTER_ADDR to the rank-0 node's reachable IP for multi-node training." >&2
+      exit 1
+      ;;
+  esac
 fi
 
 if [ "${batch_size}" -lt 1 ]; then
@@ -244,7 +268,7 @@ if [ "${world_size}" -gt 1 ] && [ $((batch_size % world_size)) -ne 0 ]; then
 fi
 
 echo "Launching Daimon FTP1: node_rank=${node_rank}/${nnodes}, gpus_per_node=${num_gpus}, world_size=${world_size}"
-echo "Rendezvous: ${master_addr}:${master_port}, timeout=${rdzv_timeout}s, global_batch=${batch_size}"
+echo "Rendezvous: ${master_addr}:${master_port}, rdzv_timeout=${rdzv_timeout}s, collective_timeout=${distributed_timeout}s, global_batch=${batch_size}"
 
 if [ "${nnodes}" -gt 1 ] && [ "${ENABLE_NCCL_SETUP:-true}" = "true" ]; then
   setup_nccl_script="${SETUP_NCCL_SCRIPT:-${SCRIPT_DIR}/setup_nccl.sh}"
@@ -263,6 +287,12 @@ fi
 
 if [ "${resume}" = "true" ] && [ -n "${pytorch_weight_path}" ]; then
   echo "RESUME=true cannot be used with PYTORCH_WEIGHT_PATH. Resume uses the existing checkpoint." >&2
+  exit 1
+fi
+
+if [ "${resume}" != "true" ] && [ -z "${pytorch_weight_path}" ] && [ "${allow_random_init}" != "true" ]; then
+  echo "Fresh two-node training requires an explicit compatible PYTORCH_WEIGHT_PATH." >&2
+  echo "Set ALLOW_RANDOM_INIT=true only when training the entire model from random initialization is intentional." >&2
   exit 1
 fi
 

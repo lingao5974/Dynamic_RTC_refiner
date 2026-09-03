@@ -13,13 +13,60 @@ if ! command -v ssh >/dev/null 2>&1; then
 fi
 
 master_port="${MASTER_PORT:-29500}"
+rdzv_timeout="${RDZV_TIMEOUT:-3600}"
 remote_repo_root="${REMOTE_REPO_ROOT:-${REPO_ROOT}}"
 exp_name="${EXP_NAME:-daimon_ftp1_mix_2node_16gpu_bs384}"
 local_cuda_visible_devices="${LOCAL_CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 remote_cuda_visible_devices="${REMOTE_CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 launcher_name="train_daimon_ftp1_mix_2node_16gpu.sh"
 
-ssh_args=(-o BatchMode=yes)
+case "${NNODES:-2}" in
+  2) ;;
+  *)
+    echo "This launcher manages exactly two nodes; NNODES must be 2." >&2
+    exit 1
+    ;;
+esac
+
+count_cuda_devices() {
+  local devices="$1"
+  local -a items
+  local item
+  local count=0
+  IFS=',' read -r -a items <<< "${devices}"
+  for item in "${items[@]}"; do
+    item="${item//[[:space:]]/}"
+    if [ -n "${item}" ]; then
+      count=$((count + 1))
+    fi
+  done
+  printf '%s' "${count}"
+}
+
+local_gpu_count="$(count_cuda_devices "${local_cuda_visible_devices}")"
+remote_gpu_count="$(count_cuda_devices "${remote_cuda_visible_devices}")"
+if [ "${local_gpu_count}" -lt 1 ] || [ "${remote_gpu_count}" -lt 1 ]; then
+  echo "Both nodes must expose at least one CUDA device." >&2
+  exit 1
+fi
+if [ "${local_gpu_count}" -ne "${remote_gpu_count}" ]; then
+  echo "This torchrun launcher requires equal GPUs per node: local=${local_gpu_count}, remote=${remote_gpu_count}." >&2
+  exit 1
+fi
+if [ -n "${GPUS_PER_NODE:-}" ]; then
+  case "${GPUS_PER_NODE}" in
+    ''|*[!0-9]*)
+      echo "GPUS_PER_NODE must be a positive integer, got: ${GPUS_PER_NODE}" >&2
+      exit 1
+      ;;
+  esac
+  if [ "${GPUS_PER_NODE}" -ne "${local_gpu_count}" ]; then
+    echo "GPUS_PER_NODE=${GPUS_PER_NODE} disagrees with LOCAL_CUDA_VISIBLE_DEVICES (${local_gpu_count})." >&2
+    exit 1
+  fi
+fi
+
+ssh_args=(-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=30 -o ServerAliveCountMax=3)
 if [ -n "${SSH_PORT:-}" ]; then
   ssh_args+=(-p "${SSH_PORT}")
 fi
@@ -29,9 +76,14 @@ fi
 
 remote_launch=(
   env
+  "NNODES=2"
+  "GPUS_PER_NODE=${remote_gpu_count}"
+  "RANK=1"
   "NODE_RANK=1"
   "MASTER_ADDR=${MASTER_ADDR}"
   "MASTER_PORT=${master_port}"
+  "RDZV_TIMEOUT=${rdzv_timeout}"
+  "TORCH_DISTRIBUTED_TIMEOUT_SECONDS=${TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-${rdzv_timeout}}"
   "EXP_NAME=${exp_name}"
   "CUDA_VISIBLE_DEVICES=${remote_cuda_visible_devices}"
 )
@@ -48,6 +100,20 @@ forwarded_env_names=(
   DATA_DIR
   LEROBOT_DATA_DIR
   LOG_DIR
+  DRY_RUN
+  BATCH_SIZE
+  NUM_TRAIN_STEPS
+  LOG_INTERVAL
+  VAL_INTERVAL
+  SAVE_INTERVAL
+  KEEP_PERIOD
+  MAX_EPISODE_CACHE_SIZE
+  DAIMON_VIDEO_BACKEND
+  LEROBOT_VIDEO_TOLERANCE_S
+  LEROBOT_VIDEO_BACKEND
+  PYTORCH_WEIGHT_PATH
+  ALLOW_RANDOM_INIT
+  ENABLE_FILE_LOG
   USE_WANDB
   USE_TORCH_COMPILE
   USE_EPISODE_BATCH_SAMPLER
@@ -64,16 +130,26 @@ forwarded_env_names=(
   NCCL_NET_GDR_LEVEL
   NCCL_IB_HCA
   NCCL_IB_GID_INDEX
+  NCCL_IB_TIMEOUT
+  NCCL_IB_RETRY_CNT
   NCCL_SOCKET_IFNAME
   GLOO_SOCKET_IFNAME
   NCCL_SOCKET_NTHREADS
   NCCL_NSOCKS_PERTHREAD
-  NCCL_CONNECT_TIMEOUT
-  NCCL_EXEC_TIMEOUT
   CUDA_DEVICE_MAX_CONNECTIONS
   TORCH_NCCL_ASYNC_ERROR_HANDLING
+  TORCH_NCCL_ENABLE_MONITORING
+  TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC
+  TORCH_NCCL_TRACE_BUFFER_SIZE
+  TORCH_NCCL_DUMP_ON_TIMEOUT
+  TORCH_DISTRIBUTED_DEBUG
   PYTORCH_CUDA_ALLOC_CONF
   OMP_NUM_THREADS
+  FTP1_ENABLE_RANK_LOCAL_COMPILE_CACHE
+  FTP1_COMPILE_CACHE_BASE
+  FTP1_TORCHDYNAMO_RECOMPILE_LIMIT
+  FTP1_TORCHDYNAMO_ACCUMULATED_RECOMPILE_LIMIT
+  FTP1_TORCHDYNAMO_CACHE_SIZE_LIMIT
 )
 for env_name in "${forwarded_env_names[@]}"; do
   if [[ -v "${env_name}" ]]; then
@@ -102,27 +178,71 @@ terminate_worker_launcher() {
     kill "${worker_ssh_pid}" 2>/dev/null || true
   fi
 }
-trap terminate_worker_launcher INT TERM EXIT
+
+master_pid=""
+terminate_local_launcher() {
+  if [ -n "${master_pid}" ] && kill -0 "${master_pid}" 2>/dev/null; then
+    kill "${master_pid}" 2>/dev/null || true
+  fi
+}
+
+terminate_launchers() {
+  terminate_local_launcher
+  terminate_worker_launcher
+}
+trap 'terminate_launchers; exit 130' INT TERM
+trap terminate_launchers EXIT
 
 echo "Launching local master as NODE_RANK=0"
 set +e
 env \
+  NNODES=2 \
+  GPUS_PER_NODE="${local_gpu_count}" \
+  RANK=0 \
   NODE_RANK=0 \
   MASTER_ADDR="${MASTER_ADDR}" \
   MASTER_PORT="${master_port}" \
+  RDZV_TIMEOUT="${rdzv_timeout}" \
+  TORCH_DISTRIBUTED_TIMEOUT_SECONDS="${TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-${rdzv_timeout}}" \
   EXP_NAME="${exp_name}" \
   CUDA_VISIBLE_DEVICES="${local_cuda_visible_devices}" \
-  bash "${SCRIPT_DIR}/${launcher_name}"
-master_status=$?
+  bash "${SCRIPT_DIR}/${launcher_name}" &
+master_pid=$!
 
-if [ "${master_status}" -ne 0 ]; then
-  terminate_worker_launcher
+# Observe both launchers. If either node fails, stop its peer immediately
+# instead of waiting for the rendezvous/collective timeout to expire.
+while kill -0 "${worker_ssh_pid}" 2>/dev/null && kill -0 "${master_pid}" 2>/dev/null; do
+  sleep 1
+done
+
+primary_status=0
+if ! kill -0 "${worker_ssh_pid}" 2>/dev/null; then
+  wait "${worker_ssh_pid}"
+  worker_status=$?
+  if [ "${worker_status}" -ne 0 ]; then
+    primary_status="${worker_status}"
+    echo "Worker launcher failed with status ${worker_status}; stopping local master." >&2
+    terminate_local_launcher
+  fi
+  wait "${master_pid}"
+  master_status=$?
+else
+  wait "${master_pid}"
+  master_status=$?
+  if [ "${master_status}" -ne 0 ]; then
+    primary_status="${master_status}"
+    echo "Local master failed with status ${master_status}; stopping worker launcher." >&2
+    terminate_worker_launcher
+  fi
+  wait "${worker_ssh_pid}"
+  worker_status=$?
 fi
-wait "${worker_ssh_pid}"
-worker_status=$?
 set -e
 
 trap - INT TERM EXIT
+if [ "${primary_status}" -ne 0 ]; then
+  exit "${primary_status}"
+fi
 if [ "${master_status}" -ne 0 ]; then
   exit "${master_status}"
 fi

@@ -1,8 +1,11 @@
 from itertools import islice
+from types import SimpleNamespace
 from typing import ClassVar
 
+import pytest
 import torch
 
+import openpi.training.data_loader as data_loader_module
 from openpi.training.data_loader import TorchDataLoader
 from openpi.training.samplers import EpisodeBatchSampler
 
@@ -72,3 +75,53 @@ def test_torch_data_loader_applies_resume_offset_to_default_batch_sampler() -> N
 
     assert loader.set_epoch(0, start_batch=3)
     assert next(iter(loader)).tolist() == [6, 7]
+
+
+def test_distributed_loader_uses_common_sampler_seed_and_rank_local_worker_seed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = {}
+
+    class FakeTorchDataLoader:
+        def __init__(self, *args, **kwargs) -> None:
+            captured.update(kwargs)
+
+    monkeypatch.setattr(data_loader_module.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(data_loader_module.torch.distributed, "get_world_size", lambda: 4)
+    monkeypatch.setattr(data_loader_module.torch.distributed, "get_rank", lambda: 3)
+    monkeypatch.setattr(data_loader_module, "TorchDataLoader", FakeTorchDataLoader)
+
+    data_loader_module._create_torch_data_loader(
+        list(range(16)),
+        SimpleNamespace(use_episode_batch_sampler=False),
+        batch_size=8,
+        shuffle=True,
+        num_batches=None,
+        num_workers=0,
+        seed=42,
+        framework="pytorch",
+        domain_batch_split=False,
+    )
+
+    assert captured["seed"] == 45
+    assert isinstance(captured["sampler"], torch.utils.data.distributed.DistributedSampler)
+    assert captured["sampler"].seed == 42
+
+
+def test_distributed_loader_rejects_truncated_global_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(data_loader_module.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(data_loader_module.torch.distributed, "get_world_size", lambda: 4)
+    monkeypatch.setattr(data_loader_module.torch.distributed, "get_rank", lambda: 0)
+
+    with pytest.raises(ValueError, match="must be divisible by world size"):
+        data_loader_module._create_torch_data_loader(
+            list(range(16)),
+            SimpleNamespace(use_episode_batch_sampler=False),
+            batch_size=10,
+            shuffle=True,
+            num_batches=None,
+            num_workers=0,
+            seed=42,
+            framework="pytorch",
+            domain_batch_split=False,
+        )

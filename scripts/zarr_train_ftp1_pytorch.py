@@ -1,9 +1,11 @@
 import contextlib
 import dataclasses
 import gc
+import hashlib
 import json
 import logging
 import os
+import pathlib
 import platform
 import shutil
 import sys
@@ -26,6 +28,7 @@ import torch.nn.parallel
 import tqdm
 from openpi.shared.wandb_compat import wandb
 
+from openpi.daimon_action_layout import DAIMON_ACTION_LAYOUT_VERSION
 from openpi.models_pytorch.ftp1_model_config import FTP1_RESERVED_ACTION_DIM
 from openpi.models_pytorch.ftp1_model_config import FTP1_SINGLE_ARM_JOINT_DIM
 import openpi.models_pytorch.ftp1_pytorch
@@ -42,7 +45,6 @@ from scripts.zarr_train_ftp1_utils import _unwrap_compile_model
 from scripts.zarr_train_ftp1_utils import check_train_config_consistency
 from scripts.zarr_train_ftp1_utils import collect_trainable_parameters
 from scripts.zarr_train_ftp1_utils import get_matching_checkpoint_parameter_names
-from scripts.zarr_train_ftp1_utils import get_ftp1_latest_checkpoint_step
 from scripts.zarr_train_ftp1_utils import load_partial_weights
 from scripts.zarr_train_ftp1_utils import load_ftp1_hpt_checkpoint
 from scripts.zarr_train_ftp1_utils import load_ftp1_model
@@ -50,6 +52,8 @@ from scripts.zarr_train_ftp1_utils import move_to_device
 from scripts.zarr_train_ftp1_utils import print_model_statistics
 from scripts.zarr_train_ftp1_utils import resolve_model_safetensors_path
 from scripts.zarr_train_ftp1_utils import save_ftp1_hpt_checkpoint
+from scripts.zarr_train_ftp1_utils import serialize_model_config_for_comparison
+from scripts.zarr_train_ftp1_utils import serialize_train_config_for_comparison
 from scripts.zarr_train_ftp1_validation_func import _build_first_batch_action_curve_images
 from scripts.zarr_train_ftp1_validation_func import aggregate_validation_metrics_across_ranks
 from scripts.zarr_train_ftp1_validation_func import combine_validation_action_masks
@@ -75,6 +79,205 @@ def _validate_direct_daimon_index_condition(*, uses_lerobot_dataset: bool, model
     """Prevent direct Daimon data from silently bypassing indexed suffix training."""
     if uses_lerobot_dataset and not bool(getattr(model_config, "use_action_index_condition", False)):
         raise ValueError("Direct Daimon LeRobot training requires model.use_action_index_condition=True")
+
+
+def _distributed_config_fingerprint(config: _config.TrainConfig) -> str:
+    """Hash all semantically relevant resolved settings for a cross-rank check."""
+    payload = {
+        "train": serialize_train_config_for_comparison(config),
+        "model": serialize_model_config_for_comparison(config.model),
+    }
+    serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+
+
+def _validate_distributed_config_consistency(config: _config.TrainConfig, *, use_ddp: bool) -> str:
+    """Fail before training if ranks parsed different commands or environment overrides."""
+    fingerprint = _distributed_config_fingerprint(config)
+    if not use_ddp:
+        return fingerprint
+
+    gathered: list[str | None] = [None] * dist.get_world_size()
+    dist.all_gather_object(gathered, fingerprint)
+    rank_groups: dict[str | None, list[int]] = {}
+    for rank, rank_fingerprint in enumerate(gathered):
+        rank_groups.setdefault(rank_fingerprint, []).append(rank)
+    if len(rank_groups) != 1:
+        summary = ", ".join(
+            f"ranks={ranks}: fingerprint={rank_fingerprint}"
+            for rank_fingerprint, ranks in rank_groups.items()
+        )
+        raise ValueError(
+            "Distributed ranks resolved different training configurations. "
+            f"Check launcher environment forwarding. {summary}"
+        )
+    return fingerprint
+
+
+def _broadcast_rank_zero_result(payload: dict | None, *, use_ddp: bool) -> dict:
+    """Broadcast a rank-0 filesystem result and raise the same error on every rank."""
+    if use_ddp:
+        objects = [payload]
+        dist.broadcast_object_list(objects, src=0)
+        payload = objects[0]
+    if payload is None:
+        raise RuntimeError("Rank 0 did not publish a filesystem operation result.")
+    if not payload["ok"]:
+        raise RuntimeError(payload["error"])
+    return payload
+
+
+_RESUME_REQUIRED_FILES = (
+    "model.safetensors",
+    "optimizer.pt",
+    "metadata.pt",
+    "model_config.json",
+    "train_config.json",
+)
+
+
+def _get_latest_resumable_checkpoint_step(checkpoint_dir: pathlib.Path) -> int:
+    """Return the newest complete checkpoint, ignoring incomplete numeric directories."""
+    if not checkpoint_dir.exists():
+        raise FileNotFoundError(f"Checkpoint directory does not exist: {checkpoint_dir}")
+    candidates = sorted(
+        (path for path in checkpoint_dir.iterdir() if path.is_dir() and path.name.isdigit()),
+        key=lambda path: int(path.name),
+        reverse=True,
+    )
+    incomplete: list[str] = []
+    for candidate in candidates:
+        missing = [name for name in _RESUME_REQUIRED_FILES if not (candidate / name).is_file()]
+        if not missing:
+            return int(candidate.name)
+        incomplete.append(f"{candidate.name}: missing={missing}")
+    detail = "; ".join(incomplete) if incomplete else "no numeric checkpoint directories"
+    raise FileNotFoundError(f"No complete resumable checkpoint found in {checkpoint_dir}: {detail}")
+
+
+def _validate_resume_checkpoint_visibility(
+    checkpoint_dir: pathlib.Path,
+    latest_step: int,
+    *,
+    use_ddp: bool,
+    require_daimon_layout: bool,
+) -> None:
+    """Ensure every rank can read the files it will load during resume."""
+    step_dir = checkpoint_dir / str(latest_step)
+    required_files = list(_RESUME_REQUIRED_FILES)
+    if require_daimon_layout:
+        required_files.append("normalization/norm_params_snapshot.json")
+    missing = [name for name in required_files if not (step_dir / name).is_file()]
+    local_status = None if not missing else f"rank={dist.get_rank() if use_ddp else 0}: missing={missing}"
+    statuses = [local_status]
+    if use_ddp:
+        statuses = [None] * dist.get_world_size()
+        dist.all_gather_object(statuses, local_status)
+    errors = [status for status in statuses if status is not None]
+    if errors:
+        raise RuntimeError(
+            "Resume checkpoint is incomplete or not mounted at the same path on every rank: "
+            + "; ".join(errors)
+        )
+
+
+def _prepare_checkpoint_directory(
+    config: _config.TrainConfig,
+    *,
+    use_ddp: bool,
+    is_main: bool,
+    require_daimon_layout: bool = False,
+) -> tuple[bool, pathlib.Path, int | None]:
+    """Let rank 0 exclusively validate/create/remove the shared checkpoint directory."""
+    payload = None
+    exp_checkpoint_dir = config.checkpoint_dir
+    if is_main:
+        try:
+            latest_step = None
+            resuming = bool(config.resume)
+            if resuming:
+                if not exp_checkpoint_dir.exists():
+                    raise FileNotFoundError(
+                        f"Experiment checkpoint directory {exp_checkpoint_dir} does not exist for resume"
+                    )
+                latest_step = _get_latest_resumable_checkpoint_step(exp_checkpoint_dir)
+                if require_daimon_layout:
+                    _validate_daimon_initialization_checkpoint_layout(
+                        str(exp_checkpoint_dir / str(latest_step))
+                    )
+                check_train_config_consistency(config, exp_checkpoint_dir, latest_step, strict=False)
+            else:
+                if exp_checkpoint_dir.exists():
+                    if config.overwrite:
+                        shutil.rmtree(exp_checkpoint_dir)
+                        logging.info("Overwriting checkpoint directory: %s", exp_checkpoint_dir)
+                    else:
+                        raise FileExistsError(
+                            f"Checkpoint directory already exists: {exp_checkpoint_dir}. "
+                            "Use resume=True, overwrite=True, or a new experiment name."
+                        )
+                exp_checkpoint_dir.mkdir(parents=True, exist_ok=False)
+            payload = {"ok": True, "resuming": resuming, "latest_step": latest_step}
+        except Exception as exc:
+            payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    payload = _broadcast_rank_zero_result(payload, use_ddp=use_ddp)
+    if payload["resuming"]:
+        _validate_resume_checkpoint_visibility(
+            exp_checkpoint_dir,
+            payload["latest_step"],
+            use_ddp=use_ddp,
+            require_daimon_layout=require_daimon_layout,
+        )
+    return bool(payload["resuming"]), exp_checkpoint_dir, payload["latest_step"]
+
+
+def _ensure_tactile_input_config(base_dataset, tactile_input_config: str, *, use_ddp: bool, is_main: bool) -> None:
+    """Generate the shared tactile config once, then verify visibility on every rank."""
+    payload = None
+    if is_main:
+        try:
+            if not os.path.exists(tactile_input_config):
+                if not hasattr(base_dataset, "generate_tactile_input_config"):
+                    raise FileNotFoundError(
+                        f"Tactile input config is missing and the dataset cannot generate it: {tactile_input_config}"
+                    )
+                base_dataset.generate_tactile_input_config(tactile_input_config)
+            payload = {"ok": True}
+        except Exception as exc:
+            payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    _broadcast_rank_zero_result(payload, use_ddp=use_ddp)
+    if not os.path.exists(tactile_input_config):
+        raise FileNotFoundError(
+            "Rank 0 prepared the tactile input config, but it is not visible on this rank: "
+            f"{tactile_input_config}. Ensure ASSETS_BASE_DIR is shared and mounted at the same path on every node."
+        )
+
+
+def _validate_daimon_initialization_checkpoint_layout(checkpoint_path: str | None) -> None:
+    """Reject a direct Daimon initialization checkpoint with stale action semantics."""
+    if checkpoint_path is None or not checkpoint_path.strip():
+        return
+    if os.path.basename(os.path.normpath(checkpoint_path)) in {"pi0", "pi05"}:
+        return
+
+    model_path = resolve_model_safetensors_path(checkpoint_path)
+    snapshot_path = model_path.parent / "normalization" / "norm_params_snapshot.json"
+    if not snapshot_path.exists():
+        raise ValueError(
+            "Daimon initialization checkpoint has no action-layout metadata: "
+            f"{snapshot_path}. Use a checkpoint trained with the current indexed layout "
+            "or initialize from the generic pi0/pi05 foundation checkpoint."
+        )
+    with snapshot_path.open() as f:
+        snapshot = json.load(f)
+    saved_version = snapshot.get("daimon_action_layout_version")
+    if saved_version != DAIMON_ACTION_LAYOUT_VERSION:
+        raise ValueError(
+            "Daimon initialization checkpoint action layout mismatch: "
+            f"code={DAIMON_ACTION_LAYOUT_VERSION!r}, checkpoint={saved_version!r}, path={snapshot_path}"
+        )
 
 
 def _read_env_int(name: str, default: int) -> int:
@@ -331,11 +534,16 @@ def train_loop(config: _config.TrainConfig):
         uses_lerobot_dataset=uses_lerobot_dataset,
         model_config=config.model,
     )
+    if uses_lerobot_dataset:
+        _validate_daimon_initialization_checkpoint_layout(config.pytorch_weight_path)
 
     use_ddp, local_rank, device = setup_ddp()
     is_main = (not use_ddp) or (dist.get_rank() == 0)
     world_size = torch.distributed.get_world_size() if use_ddp else 1
     rank = dist.get_rank() if use_ddp else 0
+    config_fingerprint = _validate_distributed_config_consistency(config, use_ddp=use_ddp)
+    if is_main:
+        logging.info("Distributed training config fingerprint: %s", config_fingerprint)
 
     compile_cache_dirs = None
     if config.use_torch_compile:
@@ -344,7 +552,7 @@ def train_loop(config: _config.TrainConfig):
         # 因此每个 rank 单独创建 cache 目录，牺牲少量磁盘空间换取编译稳定性。
         compile_cache_dirs = _configure_rank_local_compile_cache(rank=rank, local_rank=local_rank)
 
-    set_seed(config.seed, local_rank)
+    set_seed(config.seed, rank)
     logging.info(f"Running on: {platform.node()} | rank={rank}/{world_size} | local_rank={local_rank}")
     if compile_cache_dirs is not None:
         logging.info("Rank-local compile cache dirs: TORCH_COMPILE_DIR=%s, TRITON_CACHE_DIR=%s, TORCHINDUCTOR_CACHE_DIR=%s", compile_cache_dirs["TORCH_COMPILE_DIR"], compile_cache_dirs["TRITON_CACHE_DIR"], compile_cache_dirs["TORCHINDUCTOR_CACHE_DIR"])
@@ -356,52 +564,18 @@ def train_loop(config: _config.TrainConfig):
         f"Using batch size per GPU: {effective_batch_size} (total batch size across {world_size} GPUs: {config.batch_size})"
     )
 
-    # Initialize checkpoint directory and wandb
-    resuming = False
-    if config.resume:
-        # 断点恢复只允许从完整的 FTP1 checkpoint 目录恢复。
-        # get_ftp1_latest_checkpoint_step() 会先过滤掉保存中断、缺文件或结构异常的 checkpoint，
-        # 然后返回最新可用 step，避免训练从坏 checkpoint 继续。
-        # Find checkpoint directory based on experiment name
-        exp_checkpoint_dir = config.checkpoint_dir
-        if exp_checkpoint_dir.exists():
-            # Use validation to find the latest working checkpoint
-            latest_step, _ = get_ftp1_latest_checkpoint_step(exp_checkpoint_dir)
-            if latest_step is not None:
-                resuming = True
-                logging.info(
-                    f"Resuming from experiment checkpoint directory: {exp_checkpoint_dir} at step {latest_step}"
-                )
-            else:
-                raise FileNotFoundError(f"No valid checkpoints found in {exp_checkpoint_dir} for resume")
-        else:
-            raise FileNotFoundError(f"Experiment checkpoint directory {exp_checkpoint_dir} does not exist for resume")
-    elif config.overwrite and config.checkpoint_dir.exists():
-        shutil.rmtree(config.checkpoint_dir)
-        logging.info(f"Overwriting checkpoint directory: {config.checkpoint_dir}")
-
-    # Create checkpoint directory with experiment name
-    if not resuming:
-        # For new runs, create experiment-specific checkpoint directory
-        exp_checkpoint_dir = config.checkpoint_dir
-        exp_checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        logging.info(f"Created experiment checkpoint directory: {exp_checkpoint_dir}")
-    else:
-        # For resume, checkpoint_dir is already set to the experiment directory
-        logging.info(f"Using existing experiment checkpoint directory: {config.checkpoint_dir}")
-
-        # Check train config consistency with saved checkpoint
-        if is_main:
-            try:
-                # 将当前命令行解析出的 config 与 checkpoint 中保存的 train_config 做一致性检查。
-                # strict=False 表示允许一些不影响模型语义的运行期字段变化，例如日志开关、保存间隔等；
-                # 但模型结构、数据配置、动作维度、horizon 等高风险字段仍然会被拦截。
-                # 这样可以避免“表面上 resume 成功，实际训练目标已经变了”的隐蔽错误。
-                check_train_config_consistency(config, exp_checkpoint_dir, latest_step, strict=False)
-                logging.info("[✔] Train config consistency check passed")
-            except (ValueError, FileNotFoundError) as e:
-                logging.error(f"Train config consistency check failed: {e}")
-                raise
+    # Rank 0 exclusively owns destructive/shared checkpoint filesystem work and
+    # broadcasts success or failure so all ranks take the same control path.
+    resuming, exp_checkpoint_dir, latest_step = _prepare_checkpoint_directory(
+        config,
+        use_ddp=use_ddp,
+        is_main=is_main,
+        require_daimon_layout=uses_lerobot_dataset,
+    )
+    if is_main and resuming:
+        logging.info("Resuming from experiment checkpoint directory: %s at step %d", exp_checkpoint_dir, latest_step)
+    elif is_main:
+        logging.info("Created experiment checkpoint directory: %s", exp_checkpoint_dir)
 
     # Initialize wandb (only on main process)
     if is_main:
@@ -513,8 +687,12 @@ def train_loop(config: _config.TrainConfig):
         )
 
     tactile_input_config = base_dataset.default_tactile_input_config_path
-    if not os.path.exists(tactile_input_config) and hasattr(base_dataset, "generate_tactile_input_config"):
-        base_dataset.generate_tactile_input_config(tactile_input_config)
+    _ensure_tactile_input_config(
+        base_dataset,
+        tactile_input_config,
+        use_ddp=use_ddp,
+        is_main=is_main,
+    )
     if is_main:
         logging.info(f"Tactile input config file: {tactile_input_config} !!!!")
 

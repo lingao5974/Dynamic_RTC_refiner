@@ -381,20 +381,24 @@ def _create_torch_data_loader(train_dataset: Dataset,
                     num_replicas=world_size,
                     rank=rank,
                     shuffle=shuffle,
+                    seed=seed,
                     drop_last=True,
                 )
-        local_batch_size = batch_size // world_size
     else:
         world_size = jax.process_count()
         rank = jax.process_index()
-        local_batch_size = batch_size // world_size
+
+    if batch_size % world_size != 0:
+        raise ValueError(
+            f"Global batch size {batch_size} must be divisible by world size {world_size}; "
+            "otherwise ranks would silently train with a smaller effective batch."
+        )
+    local_batch_size = batch_size // world_size
 
     if local_batch_size <= 0:
         raise ValueError("Local batch size must be positive; increase batch_size or reduce world_size.")
 
     if effective_domain_batch_split:
-        if batch_size % world_size != 0:
-            raise ValueError(f"domain_batch_split requires batch_size {batch_size} to be divisible by world_size {world_size}.")
         assert isinstance(base_dataset, MultiZarrDataset)
         batch_sampler = DomainBatchSampler(
             dataset=base_dataset,
@@ -426,7 +430,13 @@ def _create_torch_data_loader(train_dataset: Dataset,
             rank,
         )
 
-    logging.info(f"local_batch_size: {local_batch_size}")
+    # Samplers use the same base seed on every rank so that they agree on one
+    # global ordering before partitioning it. The DataLoader generator instead
+    # uses a rank-specific seed because it drives worker RNG state and dataset
+    # transforms; reusing it on rank 0 of every node would duplicate stochastic
+    # action-index choices across nodes.
+    loader_seed = seed + rank
+    logging.info("local_batch_size=%d, data_loader_seed=%d (rank=%d)", local_batch_size, loader_seed, rank)
     train_data_loader = TorchDataLoader(
         train_dataset,
         local_batch_size=local_batch_size,
@@ -436,7 +446,7 @@ def _create_torch_data_loader(train_dataset: Dataset,
         batch_sampler=batch_sampler,
         num_batches=num_batches,
         num_workers=num_workers,
-        seed=seed,
+        seed=loader_seed,
         framework=framework,
     )
 

@@ -24,6 +24,7 @@ Multi-Node Training:
 """
 
 import dataclasses
+import datetime
 import gc
 import logging
 import os
@@ -103,6 +104,24 @@ def init_wandb(config: _config.TrainConfig, *, resuming: bool, enabled: bool = T
             (ckpt_dir / "wandb_id.txt").write_text(wandb.run.id)
 
 
+def _get_distributed_timeout_seconds() -> int:
+    """Return the timeout used by every process-group collective."""
+    raw_value = os.environ.get("TORCH_DISTRIBUTED_TIMEOUT_SECONDS", "1800")
+    try:
+        timeout_seconds = int(raw_value)
+    except ValueError as exc:
+        raise ValueError(
+            "TORCH_DISTRIBUTED_TIMEOUT_SECONDS must be a positive integer, "
+            f"got {raw_value!r}."
+        ) from exc
+    if timeout_seconds <= 0:
+        raise ValueError(
+            "TORCH_DISTRIBUTED_TIMEOUT_SECONDS must be a positive integer, "
+            f"got {raw_value!r}."
+        )
+    return timeout_seconds
+
+
 def setup_ddp():
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     use_ddp = world_size > 1
@@ -113,11 +132,15 @@ def setup_ddp():
 
     if use_ddp and not torch.distributed.is_initialized():
         backend = "nccl" if torch.cuda.is_available() else "gloo"
-        torch.distributed.init_process_group(backend=backend, init_method="env://")
+        timeout_seconds = _get_distributed_timeout_seconds()
 
-        # Set up debugging environment variables for DDP issues
-        if os.environ.get("TORCH_DISTRIBUTED_DEBUG") is None:
-            os.environ["TORCH_DISTRIBUTED_DEBUG"] = "INFO"
+        # This setting is consumed while the process group is initialized.
+        os.environ.setdefault("TORCH_DISTRIBUTED_DEBUG", "INFO")
+        torch.distributed.init_process_group(
+            backend=backend,
+            init_method="env://",
+            timeout=datetime.timedelta(seconds=timeout_seconds),
+        )
 
     return use_ddp, local_rank, device
 
@@ -128,11 +151,12 @@ def cleanup_ddp():
         torch.distributed.destroy_process_group()
 
 
-def set_seed(seed: int, local_rank: int):
-    torch.manual_seed(seed + local_rank)
-    np.random.seed(seed + local_rank)
+def set_seed(seed: int, process_rank: int):
+    """Seed one distributed process; global rank avoids cross-node duplicates."""
+    torch.manual_seed(seed + process_rank)
+    np.random.seed(seed + process_rank)
     if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed + local_rank)
+        torch.cuda.manual_seed_all(seed + process_rank)
 
 
 def build_datasets(config: _config.TrainConfig):
@@ -289,6 +313,48 @@ def get_latest_checkpoint_step(checkpoint_dir):
     return max(checkpoint_steps) if checkpoint_steps else None
 
 
+def _prepare_checkpoint_directory(config, *, use_ddp: bool, is_main: bool):
+    """Perform shared checkpoint directory mutations on global rank 0 only."""
+    payload = None
+    if is_main:
+        try:
+            checkpoint_dir = config.checkpoint_dir
+            latest_step = None
+            if config.resume:
+                if not checkpoint_dir.exists():
+                    raise FileNotFoundError(
+                        f"Experiment checkpoint directory {checkpoint_dir} does not exist for resume"
+                    )
+                latest_step = get_latest_checkpoint_step(checkpoint_dir)
+                if latest_step is None:
+                    raise FileNotFoundError(f"No valid checkpoints found in {checkpoint_dir} for resume")
+                resuming = True
+            else:
+                resuming = False
+                if checkpoint_dir.exists():
+                    if config.overwrite:
+                        shutil.rmtree(checkpoint_dir)
+                    else:
+                        raise FileExistsError(
+                            f"Checkpoint directory already exists: {checkpoint_dir}. "
+                            "Use resume=True, overwrite=True, or a new experiment name."
+                        )
+                checkpoint_dir.mkdir(parents=True, exist_ok=False)
+            payload = {"ok": True, "resuming": resuming, "latest_step": latest_step}
+        except Exception as exc:
+            payload = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+    if use_ddp:
+        objects = [payload]
+        dist.broadcast_object_list(objects, src=0)
+        payload = objects[0]
+    if payload is None:
+        raise RuntimeError("Rank 0 did not publish a checkpoint directory result.")
+    if not payload["ok"]:
+        raise RuntimeError(payload["error"])
+    return bool(payload["resuming"]), payload["latest_step"]
+
+
 def log_memory_usage(device, step, phase="unknown"):
     """Log detailed memory usage information."""
     if not torch.cuda.is_available():
@@ -316,39 +382,21 @@ def log_memory_usage(device, step, phase="unknown"):
 
 def train_loop(config: _config.TrainConfig):
     use_ddp, local_rank, device = setup_ddp()
-    is_main = (not use_ddp) or (dist.get_rank() == 0)
-    set_seed(config.seed, local_rank)
+    process_rank = dist.get_rank() if use_ddp else 0
+    is_main = process_rank == 0
+    set_seed(config.seed, process_rank)
 
-    # Initialize checkpoint directory and wandb
-    resuming = False
-    if config.resume:
-        # Find checkpoint directory based on experiment name
-        exp_checkpoint_dir = config.checkpoint_dir
-        if exp_checkpoint_dir.exists():
-            # Use validation to find the latest working checkpoint
-            latest_step = get_latest_checkpoint_step(exp_checkpoint_dir)
-            if latest_step is not None:
-                resuming = True
-                logging.info(
-                    f"Resuming from experiment checkpoint directory: {exp_checkpoint_dir} at step {latest_step}"
-                )
-            else:
-                raise FileNotFoundError(f"No valid checkpoints found in {exp_checkpoint_dir} for resume")
-        else:
-            raise FileNotFoundError(f"Experiment checkpoint directory {exp_checkpoint_dir} does not exist for resume")
-    elif config.overwrite and config.checkpoint_dir.exists():
-        shutil.rmtree(config.checkpoint_dir)
-        logging.info(f"Overwriting checkpoint directory: {config.checkpoint_dir}")
-
-    # Create checkpoint directory with experiment name
-    if not resuming:
-        # For new runs, create experiment-specific checkpoint directory
-        exp_checkpoint_dir = config.checkpoint_dir
-        exp_checkpoint_dir.mkdir(parents=True, exist_ok=True)
-        logging.info(f"Created experiment checkpoint directory: {exp_checkpoint_dir}")
-    else:
-        # For resume, checkpoint_dir is already set to the experiment directory
-        logging.info(f"Using existing experiment checkpoint directory: {config.checkpoint_dir}")
+    # Rank 0 owns shared directory creation/removal, and broadcasts the result
+    # so every rank follows the same resume/fresh-run path.
+    resuming, latest_step = _prepare_checkpoint_directory(config, use_ddp=use_ddp, is_main=is_main)
+    if is_main and resuming:
+        logging.info(
+            "Resuming from experiment checkpoint directory: %s at step %d",
+            config.checkpoint_dir,
+            latest_step,
+        )
+    elif is_main:
+        logging.info("Created experiment checkpoint directory: %s", config.checkpoint_dir)
 
     # Initialize wandb (only on main process)
     if is_main:

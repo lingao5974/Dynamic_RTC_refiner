@@ -191,7 +191,7 @@ def test_server_layout_metadata_rejects_old_version_or_column_order() -> None:
         _validate_server_action_layout({"daimon_action_columns": list(reversed(DAIMON_ACTION_COLUMNS))})
 
 
-def test_realtime_server_requires_complete_v13_contract() -> None:
+def test_realtime_server_requires_complete_v14_contract() -> None:
     metadata = {
         "daimon_action_layout_version": DAIMON_ACTION_LAYOUT_VERSION,
         "daimon_action_columns": list(DAIMON_ACTION_COLUMNS),
@@ -199,15 +199,15 @@ def test_realtime_server_requires_complete_v13_contract() -> None:
         "relative_action_reference": "indexed_current_state",
         "max_action_index": DAIMON_MAX_ACTION_INDEX,
         "rtc_frozen_future_steps": DAIMON_RTC_FROZEN_FUTURE_STEPS,
-        "rtc_semantics": "hard_inpaint_previous_plan_before_action_index_plus_2",
+        "rtc_semantics": "clean_prefix_action_index_to_action_index_plus_3_exclusive",
     }
-    _validate_server_action_layout(metadata, require_indexed_v13=True)
+    _validate_server_action_layout(metadata, require_indexed_contract=True)
 
     for missing_key in metadata:
         incomplete = dict(metadata)
         incomplete.pop(missing_key)
         with pytest.raises(ValueError, match="Realtime server"):
-            _validate_server_action_layout(incomplete, require_indexed_v13=True)
+            _validate_server_action_layout(incomplete, require_indexed_contract=True)
 
 
 def test_lerobot_prompt_uses_dataset_by_default_and_allows_override(tmp_path) -> None:

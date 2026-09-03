@@ -109,7 +109,7 @@ def _resolve_daimon_action_mask(
 def _validate_daimon_action_joint_rep(action_joint_rep: str) -> None:
     if action_joint_rep != "relative":
         raise ValueError(
-            "Daimon indexed VTLA v13 requires checkpoint action_joint_rep='relative', "
+            "Daimon indexed VTLA v14 requires checkpoint action_joint_rep='relative', "
             f"got {action_joint_rep!r}"
         )
 
@@ -397,7 +397,7 @@ def main() -> None:
         "returns_full_action_chunk": True,
         "max_action_index": DAIMON_MAX_ACTION_INDEX,
         "rtc_frozen_future_steps": DAIMON_RTC_FROZEN_FUTURE_STEPS,
-        "rtc_semantics": "hard_inpaint_previous_plan_before_action_index_plus_2",
+        "rtc_semantics": "clean_prefix_action_index_to_action_index_plus_3_exclusive",
         "single_arm_action_rep_dim": single_arm_action_rep_dim,
         "reserved_action_dim": reserved_action_dim,
         "daimon_action_layout_version": DAIMON_ACTION_LAYOUT_VERSION,

@@ -120,25 +120,25 @@ def test_indexed_sample_expresses_actions_relative_to_indexed_state() -> None:
         sample_at_zero["actions"][:, active_indices] - 5.0,
     )
     np.testing.assert_allclose(sample_at_five["action_mask"][:, active_indices], 1.0)
-    np.testing.assert_allclose(sample_at_five["action_loss_weight"][:7, active_indices], 0.0)
-    np.testing.assert_allclose(sample_at_five["action_loss_weight"][7:, active_indices], 1.0)
+    np.testing.assert_allclose(sample_at_five["action_loss_weight"][:8, active_indices], 0.0)
+    np.testing.assert_allclose(sample_at_five["action_loss_weight"][8:, active_indices], 1.0)
     np.testing.assert_allclose(sample_at_zero["chunk_start_state"][0, active_indices], robot_joints[0])
     np.testing.assert_allclose(sample_at_five["chunk_start_state"][0, active_indices], robot_joints[0])
     np.testing.assert_array_equal(sample_at_five["chunk_start_state_mask"], np.ones((1,), dtype=np.bool_))
     np.testing.assert_allclose(sample_at_five["state"][0, active_indices], robot_joints[5])
 
 
-def test_daimon_rtc_prediction_window_reserves_two_future_steps_and_stops_at_25() -> None:
+def test_daimon_rtc_prediction_window_reserves_current_plus_two_future_steps_and_stops_at_25() -> None:
     assert get_daimon_prediction_start(0) == 0
-    assert get_daimon_prediction_start(5) == 7
-    assert get_daimon_prediction_start(DAIMON_MAX_ACTION_INDEX) == 27
+    assert get_daimon_prediction_start(5) == 8
+    assert get_daimon_prediction_start(DAIMON_MAX_ACTION_INDEX) == 28
     dataset = _dataset_without_io()
     max_index_weights = dataset._make_action_loss_weights(  # noqa: SLF001
         np.ones((30, 1), dtype=np.float32),
         get_daimon_prediction_start(DAIMON_MAX_ACTION_INDEX),
     )
-    np.testing.assert_array_equal(max_index_weights[:27], 0.0)
-    np.testing.assert_array_equal(max_index_weights[27:], 1.0)
+    np.testing.assert_array_equal(max_index_weights[:28], 0.0)
+    np.testing.assert_array_equal(max_index_weights[28:], 1.0)
     for invalid_index in (26, 29):
         with pytest.raises(ValueError, match=r"\[0, 25\]"):
             get_daimon_prediction_start(invalid_index)
@@ -152,7 +152,7 @@ def test_streaming_norm_stats_include_every_indexed_action_reference() -> None:
     dataset.episode_infos = [SimpleNamespace(length_30hz=2)]
 
     robot_joints = np.asarray([[0.0] * 7, [5.0] * 7], dtype=np.float32)
-    robot_actions = np.asarray([[10.0] * 7, [20.0] * 7], dtype=np.float32)
+    robot_actions = np.asarray([[10.0] * 7, [30.0] * 7], dtype=np.float32)
     episode = {"robot_joints": robot_joints, "robot_actions": robot_actions}
     dataset._global_to_episode_frame = lambda _: (0, 0)  # type: ignore[method-assign]  # noqa: SLF001
     dataset._load_lerobot_jsonl_episode_metadata = lambda _: episode  # type: ignore[method-assign]  # noqa: SLF001
@@ -161,9 +161,9 @@ def test_streaming_norm_stats_include_every_indexed_action_reference() -> None:
     joint_indices, gripper_indices = get_daimon_ftp1_layout_indices(48, arm_side="left")
     active_indices = [*joint_indices, *gripper_indices]
 
-    # Index 0 contributes [10, 20]. In this two-step miniature horizon,
-    # index 1's two-frame RTC buffer leaves no replaceable action.
-    np.testing.assert_allclose(stats["params"]["actions"]["mean"][active_indices], 15.0)
+    # Index 0 contributes [10, 30]. Index 1 has no supervised postfix in this
+    # miniature horizon, but its visible clean action contributes 30 - 5 = 25.
+    np.testing.assert_allclose(stats["params"]["actions"]["mean"][active_indices], 65.0 / 3.0)
     np.testing.assert_allclose(stats["params"]["state"]["mean"][active_indices], 2.5)
 
 

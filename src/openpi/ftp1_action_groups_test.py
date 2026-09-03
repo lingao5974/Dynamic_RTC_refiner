@@ -44,7 +44,7 @@ def test_indexed_suffix_loss_normalizes_each_sample_by_its_supervised_count() ->
     ).requires_grad_()
     mask = torch.ones_like(per_element_loss)
     weights = torch.ones_like(per_element_loss)
-    weights[1, :27] = 0.0
+    weights[1, :28] = 0.0
 
     result = compute_weighted_masked_loss(
         per_element_loss,
@@ -53,7 +53,7 @@ def test_indexed_suffix_loss_normalizes_each_sample_by_its_supervised_count() ->
         normalize_by_supervised_count_per_sample=True,
     )
 
-    # The 30-step cold-start sample and 3-step index-25 sample contribute
+    # The 30-step cold-start sample and 2-step index-25 sample contribute
     # equally; their respective supervised means are 2 and 4.
     assert result.item() == pytest.approx(3.0)
     result.backward()
@@ -67,7 +67,7 @@ def test_all_daimon_indices_receive_equal_total_gradient() -> None:
     mask = torch.ones_like(per_element_loss)
     weights = torch.zeros_like(per_element_loss)
     for action_index in range(26):
-        prediction_start = 0 if action_index == 0 else action_index + 2
+        prediction_start = 0 if action_index == 0 else action_index + 3
         weights[action_index, prediction_start:] = 1.0
 
     result = compute_weighted_masked_loss(

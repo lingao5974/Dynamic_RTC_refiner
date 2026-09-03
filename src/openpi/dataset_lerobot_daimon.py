@@ -584,7 +584,7 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         self.action_joint_rep = str(getattr(data_config, "action_joint_rep", "relative"))
         if self.action_joint_rep != "relative":
             raise ValueError(
-                "Daimon indexed VTLA v13 requires action_joint_rep='relative' for all joints and gripper, "
+                "Daimon indexed VTLA v14 requires action_joint_rep='relative' for all joints and gripper, "
                 f"got {self.action_joint_rep!r}"
             )
         self.dataset_dirs = _resolve_dataset_dirs(data_config)
@@ -986,7 +986,7 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         """将 joint_1..joint_6 + gripper 全部表示为相对当前 indexed state 的 delta。"""
         rep = str(getattr(self.data_config, "action_joint_rep", "relative"))
         if rep != "relative":
-            raise ValueError(f"Daimon indexed VTLA v13 requires action_joint_rep='relative', got {rep!r}")
+            raise ValueError(f"Daimon indexed VTLA v14 requires action_joint_rep='relative', got {rep!r}")
 
         actions = np.asarray(raw_actions, dtype=np.float32).copy()
         state = np.asarray(raw_state, dtype=np.float32)
@@ -1016,7 +1016,7 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         - state: 当前 7 维 robot state 映射后的 FTP1 大布局；
         - actions: 未来 action_horizon 个 30Hz 动作，同样映射到 FTP1 大布局；
         - action_mask: 只表示布局中的有效维度；
-        - action_loss_weight: 冷启动全量监督，续推时仅 index+2 起的 action 参与训练。
+        - action_loss_weight: 冷启动全量监督，续推时仅 index+3 起的 action 参与训练。
         """
         idx = int(idx)
         if isinstance(action_index, (bool, np.bool_)) or not isinstance(action_index, (int, np.integer)):
@@ -1267,7 +1267,7 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
                 actions, action_mask = self._map_action_to_ftp1_layout(represented_actions)
                 action_mask = self._make_action_loss_weights(
                     action_mask,
-                    min(get_daimon_prediction_start(norm_action_index), self.action_horizon),
+                    norm_action_index,
                 )
                 pending_states.append(state)
                 pending_actions.append(actions)
@@ -1377,7 +1377,7 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
                 actions, action_mask = self._map_action_to_ftp1_layout(represented_actions)
                 action_mask = self._make_action_loss_weights(
                     action_mask,
-                    min(get_daimon_prediction_start(norm_action_index), self.action_horizon),
+                    norm_action_index,
                 )
                 action_accumulator.update(actions[..., norm_dim], action_mask[..., norm_dim])
 

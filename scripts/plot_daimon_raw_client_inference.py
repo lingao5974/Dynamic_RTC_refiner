@@ -224,33 +224,33 @@ def _resolve_server_contract_value(
     return cli_value
 
 
-def _validate_server_action_layout(server_metadata: dict, *, require_indexed_v13: bool = False) -> None:
+def _validate_server_action_layout(server_metadata: dict, *, require_indexed_contract: bool = False) -> None:
     server_layout_version = server_metadata.get("daimon_action_layout_version")
-    if require_indexed_v13 and server_layout_version != DAIMON_ACTION_LAYOUT_VERSION:
+    if require_indexed_contract and server_layout_version != DAIMON_ACTION_LAYOUT_VERSION:
         raise ValueError(
             "Realtime server must advertise the exact Daimon action layout: "
             f"client={DAIMON_ACTION_LAYOUT_VERSION!r}, server={server_layout_version!r}"
         )
-    if not require_indexed_v13 and server_layout_version not in {None, "", DAIMON_ACTION_LAYOUT_VERSION}:
+    if not require_indexed_contract and server_layout_version not in {None, "", DAIMON_ACTION_LAYOUT_VERSION}:
         raise ValueError(
             "Daimon action layout mismatch: "
             f"client={DAIMON_ACTION_LAYOUT_VERSION!r}, server={server_layout_version!r}"
         )
     server_action_columns = server_metadata.get("daimon_action_columns")
-    if require_indexed_v13 and server_action_columns is None:
+    if require_indexed_contract and server_action_columns is None:
         raise ValueError("Realtime server must advertise daimon_action_columns")
     if server_action_columns is not None and tuple(server_action_columns) != DAIMON_ACTION_COLUMNS:
         raise ValueError(
             "Daimon action column mismatch: "
             f"client={list(DAIMON_ACTION_COLUMNS)!r}, server={list(server_action_columns)!r}"
         )
-    if require_indexed_v13:
+    if require_indexed_contract:
         required_values = {
             "action_joint_rep": "relative",
             "relative_action_reference": "indexed_current_state",
             "max_action_index": DAIMON_MAX_ACTION_INDEX,
             "rtc_frozen_future_steps": DAIMON_RTC_FROZEN_FUTURE_STEPS,
-            "rtc_semantics": "hard_inpaint_previous_plan_before_action_index_plus_2",
+            "rtc_semantics": "clean_prefix_action_index_to_action_index_plus_3_exclusive",
         }
         for name, expected in required_values.items():
             if server_metadata.get(name) != expected:
@@ -1090,7 +1090,7 @@ def main() -> None:
     print("server_metadata:", server_metadata)
 
     policy_mode = _resolve_policy_mode(args.policy_mode, server_metadata)
-    _validate_server_action_layout(server_metadata, require_indexed_v13=policy_mode == "realtime")
+    _validate_server_action_layout(server_metadata, require_indexed_contract=policy_mode == "realtime")
     args.action_joint_rep = _resolve_server_contract_value(
         "action_joint_rep",
         args.action_joint_rep,

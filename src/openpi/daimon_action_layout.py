@@ -29,10 +29,10 @@ DAIMON_ROBOT_DIM = DAIMON_ACTION_DIM
 FTP1_SINGLE_ARM_JOINT_DIM = 7
 FTP1_GRIPPER_HAND_SLOT_INDEX = 28
 DAIMON_MAX_ACTION_INDEX = 25
-DAIMON_RTC_FROZEN_FUTURE_STEPS = 2
+DAIMON_RTC_FROZEN_FUTURE_STEPS = 3
 
 # Bump this whenever the raw fields, FTP1 slots, or relative-reference semantics change.
-DAIMON_ACTION_LAYOUT_VERSION = "left_arm_v13_indexed_relative_dit_state_rtc2_max25"
+DAIMON_ACTION_LAYOUT_VERSION = "left_arm_v14_indexed_relative_dit_state_rtc3_clean_prefix_max25"
 
 
 def get_daimon_prediction_start(action_index: int) -> int:

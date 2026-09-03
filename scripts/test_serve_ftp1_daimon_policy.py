@@ -80,7 +80,7 @@ def test_server_rejects_cli_checkpoint_contract_mismatch() -> None:
         )
 
 
-def test_server_rejects_nonrelative_v13_checkpoint() -> None:
+def test_server_rejects_nonrelative_v14_checkpoint() -> None:
     _validate_daimon_action_joint_rep("relative")
     with pytest.raises(ValueError, match="requires checkpoint action_joint_rep='relative'"):
         _validate_daimon_action_joint_rep("mix")
@@ -122,7 +122,7 @@ def test_indexed_policy_reuses_cache_and_returns_full_action_chunk() -> None:
     np.testing.assert_allclose(wrapper.calls[1]["chunk_start_state"], 1.0)
     np.testing.assert_allclose(wrapper.calls[1]["state"], 6.0)
     assert continuation["valid_from"] == 6
-    assert continuation["prediction_from"] == 8
+    assert continuation["prediction_from"] == 9
     assert not continuation["valid_mask"][:6].any()
     assert continuation["valid_mask"][6:].all()
 

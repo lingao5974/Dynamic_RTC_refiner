@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 import torch
 
-from openpi.models_pytorch.ftp1_pytorch import apply_rtc_hard_constraint
+from openpi.models_pytorch.ftp1_pytorch import apply_rtc_clean_constraint
 from openpi.policies.ftp1_inference_wrapper import FTP1InferenceWrapper
 
 
@@ -126,12 +126,10 @@ def test_rtc_action_normalization_exactly_inverts_denormalization_outside_clip_r
     np.testing.assert_allclose(ordinary, ordinary_clipped_value, atol=1e-5)
     np.testing.assert_allclose(rtc_prefix, model_actions, atol=1e-5)
 
-    frozen = apply_rtc_hard_constraint(
+    frozen = apply_rtc_clean_constraint(
         latent=torch.zeros((1, 4, 2)),
-        flow_time=torch.tensor(0.0),
-        base_noise=torch.ones((1, 4, 2)),
         prefix_actions=torch.from_numpy(rtc_prefix[None, ...]),
-        frozen_mask=torch.ones((1, 4, 2), dtype=torch.bool),
+        clean_mask=torch.ones((1, 4, 2), dtype=torch.bool),
     )
     frozen_raw = wrapper.denormalize_action(frozen[0].numpy())
     np.testing.assert_allclose(frozen_raw, raw_actions, atol=1e-5)

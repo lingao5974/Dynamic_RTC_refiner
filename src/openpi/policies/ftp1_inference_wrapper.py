@@ -261,6 +261,8 @@ from typing import Any
 import numpy as np
 import torch
 
+from openpi.daimon_action_layout import DAIMON_RTC_FROZEN_FUTURE_STEPS
+
 # Add project root to path for imports
 _project_root = pathlib.Path(__file__).parent.parent.parent.parent
 if str(_project_root) not in sys.path:
@@ -1043,7 +1045,7 @@ class FTP1InferenceWrapper:
         action_index: int = 0,
         chunk_start_state: np.ndarray | None = None,
         rtc_prefix_actions: np.ndarray | None = None,
-        rtc_frozen_future_steps: int = 2,
+        rtc_frozen_future_steps: int = DAIMON_RTC_FROZEN_FUTURE_STEPS,
         vlm_cache: Any | None = None,
         return_vlm_cache: bool = False,
     ) -> np.ndarray | tuple[np.ndarray, Any]:

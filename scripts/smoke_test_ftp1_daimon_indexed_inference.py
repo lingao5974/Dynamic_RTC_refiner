@@ -66,7 +66,7 @@ def _validate_metadata(metadata: dict) -> tuple[int, int, int, str]:
     if int(metadata.get("max_action_index", -1)) != DAIMON_MAX_ACTION_INDEX:
         raise ValueError("Server does not advertise the max action index 25 contract")
     if int(metadata.get("rtc_frozen_future_steps", -1)) != DAIMON_RTC_FROZEN_FUTURE_STEPS:
-        raise ValueError("Server does not advertise the two-frame RTC contract")
+        raise ValueError("Server does not advertise the current-plus-two-frame RTC contract")
     single_arm_dim = int(metadata["single_arm_action_rep_dim"])
     reserved_dim = int(metadata["reserved_action_dim"])
     action_joint_rep = str(metadata["action_joint_rep"])

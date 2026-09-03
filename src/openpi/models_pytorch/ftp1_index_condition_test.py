@@ -8,8 +8,11 @@ from transformers.cache_utils import DynamicCache
 from openpi.models_pytorch.ftp1_model_config import FTP1ModelConfig
 from openpi.models_pytorch.ftp1_pytorch import FTP1Pytorch
 from openpi.models_pytorch.ftp1_pytorch import FTP1VLMCache
-from openpi.models_pytorch.ftp1_pytorch import apply_rtc_hard_constraint
-from openpi.models_pytorch.ftp1_pytorch import build_rtc_frozen_mask
+from openpi.models_pytorch.ftp1_pytorch import apply_rtc_clean_constraint
+from openpi.models_pytorch.ftp1_pytorch import build_indexed_action_token_mask
+from openpi.models_pytorch.ftp1_pytorch import build_per_action_flow_time
+from openpi.models_pytorch.ftp1_pytorch import build_rtc_clean_prefix_mask
+from openpi.models_pytorch.ftp1_pytorch import build_rtc_preserved_output_mask
 
 
 def _index_only_model() -> FTP1Pytorch:
@@ -117,42 +120,87 @@ def test_chunk_start_and_current_state_use_distinct_learned_positions() -> None:
     torch.testing.assert_close(current[0, 0], torch.tensor([4.0, 5.0, 6.0]))
 
 
-def test_rtc_freezes_executed_prefix_and_two_future_steps() -> None:
+def test_indexed_masks_separate_executed_committed_and_predicted_actions() -> None:
     action_masks = torch.ones(2, 30, 3, dtype=torch.bool)
     action_masks[:, :, 2] = False
 
-    frozen = build_rtc_frozen_mask(
+    preserved = build_rtc_preserved_output_mask(
         torch.tensor([0, 5]),
         action_horizon=30,
-        frozen_future_steps=2,
+        frozen_future_steps=3,
+        action_masks=action_masks,
+    )
+    clean = build_rtc_clean_prefix_mask(
+        torch.tensor([0, 5]),
+        action_horizon=30,
+        frozen_future_steps=3,
+        action_masks=action_masks,
+    )
+    tokens = build_indexed_action_token_mask(
+        torch.tensor([0, 5]),
+        action_horizon=30,
         action_masks=action_masks,
     )
 
-    assert not frozen[0].any()
-    assert frozen[1, :7, :2].all()
-    assert not frozen[1, 7:].any()
-    assert not frozen[:, :, 2].any()
+    assert not preserved[0].any()
+    assert preserved[1, :8, :2].all()
+    assert not preserved[1, 8:].any()
+    assert not preserved[:, :, 2].any()
+    assert not clean[0].any()
+    assert not clean[1, :5].any()
+    assert clean[1, 5:8, :2].all()
+    assert not clean[1, 8:].any()
+    assert tokens[0].all()
+    assert not tokens[1, :5].any()
+    assert tokens[1, 5:].all()
 
 
-def test_rtc_constraint_is_exact_at_the_end_of_flow() -> None:
+def test_rtc_clean_constraint_is_exact_at_every_flow_step() -> None:
     latent = torch.full((1, 4, 1), 9.0)
-    noise = torch.full_like(latent, -3.0)
     previous = torch.arange(4, dtype=torch.float32).reshape(1, 4, 1)
     frozen = torch.tensor([[[True], [True], [False], [False]]])
 
-    constrained = apply_rtc_hard_constraint(latent, torch.tensor(0.0), noise, previous, frozen)
+    constrained = apply_rtc_clean_constraint(latent, previous, frozen)
 
     torch.testing.assert_close(constrained[:, :2], previous[:, :2])
     torch.testing.assert_close(constrained[:, 2:], latent[:, 2:])
+
+
+def test_index_10_uses_clean_time_only_for_actions_10_through_12() -> None:
+    action_masks = torch.ones(1, 30, 1, dtype=torch.bool)
+    action_index = torch.tensor([10])
+    token_mask = build_indexed_action_token_mask(
+        action_index,
+        action_horizon=30,
+        action_masks=action_masks,
+    )
+    clean_mask = build_rtc_clean_prefix_mask(
+        action_index,
+        action_horizon=30,
+        frozen_future_steps=3,
+        action_masks=action_masks,
+    )
+
+    action_time = build_per_action_flow_time(
+        torch.tensor([0.6]),
+        batch_size=1,
+        action_horizon=30,
+        clean_prefix_mask=clean_mask,
+        action_token_masks=token_mask,
+    )
+
+    torch.testing.assert_close(action_time[:, :13], torch.zeros(1, 13))
+    torch.testing.assert_close(action_time[:, 13:], torch.full((1, 17), 0.6))
 
 
 @pytest.mark.parametrize("num_steps", [2, 5, 7])
 def test_sample_actions_applies_rtc_constraint_inside_euler_loop(num_steps: int) -> None:
     model = FTP1Pytorch.__new__(FTP1Pytorch)
     nn.Module.__init__(model)
-    model.config = SimpleNamespace(action_horizon=4, action_dim=1, use_tactile_input=False)
+    model.config = SimpleNamespace(action_horizon=5, action_dim=1, use_tactile_input=False)
     model.state_input_mode = "none"
     model.use_tactile_expert_branch = False
+    model.use_action_index_condition = True
     model._preprocess_observation = lambda observation, train: (  # noqa: SLF001
         [],
         [],
@@ -166,14 +214,20 @@ def test_sample_actions_applies_rtc_constraint_inside_euler_loop(num_steps: int)
         None,
         None,
         None,
-        torch.ones(1, 4, 1, dtype=torch.bool),
+        torch.ones(1, 5, 1, dtype=torch.bool),
         None,
         torch.tensor([1]),
     )
     model._embed_action_index = lambda *args: (None, None, None)  # noqa: SLF001
     model._validate_vlm_cache = lambda *args: None  # noqa: SLF001
     model._resolve_attn_implementation = lambda **kwargs: "eager"  # noqa: SLF001
-    model.denoise_step = lambda *args, **kwargs: torch.zeros_like(args[2])
+    denoise_calls = []
+
+    def denoise_step(*args, **kwargs):
+        denoise_calls.append((args[3].clone(), kwargs["action_token_masks"].clone()))
+        return torch.zeros_like(args[2])
+
+    model.denoise_step = denoise_step
     model.paligemma_with_expert = SimpleNamespace(
         paligemma=SimpleNamespace(
             language_model=SimpleNamespace(config=SimpleNamespace(_attn_implementation="eager"))
@@ -186,7 +240,7 @@ def test_sample_actions_applies_rtc_constraint_inside_euler_loop(num_steps: int)
         prefix_position_ids=torch.zeros(1, 1, dtype=torch.long),
         model_id=id(model),
     )
-    previous = torch.tensor([[[1.0], [2.0], [3.0], [4.0]]])
+    previous = torch.tensor([[[1.0], [2.0], [3.0], [4.0], [5.0]]])
 
     sampled = model.sample_actions(
         torch.device("cpu"),
@@ -195,11 +249,16 @@ def test_sample_actions_applies_rtc_constraint_inside_euler_loop(num_steps: int)
         num_steps=num_steps,
         vlm_cache=cache,
         rtc_prefix_actions=previous,
-        rtc_frozen_future_steps=2,
+        rtc_frozen_future_steps=3,
     )
 
-    assert torch.equal(sampled[:, :3], previous[:, :3])
-    torch.testing.assert_close(sampled[:, 3:], torch.full((1, 1, 1), -3.0))
+    assert torch.equal(sampled[:, :4], previous[:, :4])
+    torch.testing.assert_close(sampled[:, 4:], torch.full((1, 1, 1), -3.0))
+    for per_action_time, token_mask in denoise_calls:
+        assert per_action_time.shape == (1, 5)
+        torch.testing.assert_close(per_action_time[:, 1:4], torch.zeros(1, 3))
+        assert per_action_time[:, 4].item() > 0
+        assert torch.equal(token_mask, torch.tensor([[False, True, True, True, True]]))
 
 
 @pytest.mark.parametrize("num_steps", [0, -1])

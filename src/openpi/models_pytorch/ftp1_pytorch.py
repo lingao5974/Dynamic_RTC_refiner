@@ -1,18 +1,17 @@
 from dataclasses import dataclass
 import logging
 import math
+
 import torch
 from torch import Tensor
 from torch import nn
 import torch.nn.functional as F  # noqa: N812
 from transformers.cache_utils import DynamicCache
 
+from openpi.daimon_action_layout import DAIMON_RTC_FROZEN_FUTURE_STEPS
 from openpi.ftp1_action_groups import compute_weighted_masked_loss
 from openpi.ftp1_action_groups import zero_invalid_action_dims
 import openpi.models.gemma as _gemma
-from openpi.models_pytorch.pi0_pytorch import create_sinusoidal_pos_embedding
-from openpi.models_pytorch.pi0_pytorch import sample_beta
-import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
 from openpi.models_pytorch.ftp1_attention_masks import build_action_denoise_layout
 from openpi.models_pytorch.ftp1_attention_masks import build_expert_attention_layout
 from openpi.models_pytorch.ftp1_attention_masks import build_prefix_attention_layout
@@ -21,6 +20,9 @@ from openpi.models_pytorch.ftp1_blocks import FourierStateEncoder
 from openpi.models_pytorch.ftp1_blocks import FTP1HptTactileEncoder
 from openpi.models_pytorch.ftp1_gemma_pytorch import FTP1PaliGemmaWithExpertModel
 from openpi.models_pytorch.ftp1_model_config import FTP1ModelConfig
+from openpi.models_pytorch.pi0_pytorch import create_sinusoidal_pos_embedding
+from openpi.models_pytorch.pi0_pytorch import sample_beta
+import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
 
 
 @dataclass(frozen=True)
@@ -33,14 +35,14 @@ class FTP1VLMCache:
     model_id: int
 
 
-def build_rtc_frozen_mask(
+def build_rtc_preserved_output_mask(
     action_index: Tensor,
     *,
     action_horizon: int,
     frozen_future_steps: int,
     action_masks: Tensor | None = None,
 ) -> Tensor:
-    """Build the hard RTC mask for the old prefix plus committed future steps."""
+    """Build the output-preservation mask for the old prefix plus committed future steps."""
     if frozen_future_steps < 0:
         raise ValueError("frozen_future_steps must be non-negative")
     target_device = action_masks.device if action_masks is not None else action_index.device
@@ -65,18 +67,103 @@ def build_rtc_frozen_mask(
     return mask[:, :, None] & action_masks.to(dtype=torch.bool, device=action_index.device)
 
 
-def apply_rtc_hard_constraint(
-    latent: Tensor,
-    flow_time: Tensor,
-    base_noise: Tensor,
-    prefix_actions: Tensor,
-    frozen_mask: Tensor,
+def build_indexed_action_token_mask(
+    action_index: Tensor,
+    *,
+    action_horizon: int,
+    action_masks: Tensor | None = None,
 ) -> Tensor:
-    """Clamp RTC positions to the known action's forward noising path."""
-    while flow_time.ndim < latent.ndim:
-        flow_time = flow_time.unsqueeze(-1)
-    reference = flow_time * base_noise + (1 - flow_time) * prefix_actions
-    return torch.where(frozen_mask, reference, latent)
+    """Mask already-executed action tokens while retaining the current and future tokens."""
+    target_device = action_masks.device if action_masks is not None else action_index.device
+    action_index = torch.as_tensor(action_index, dtype=torch.long, device=target_device)
+    if action_index.ndim == 2 and action_index.shape[1] == 1:
+        action_index = action_index[:, 0]
+    if action_index.ndim != 1:
+        raise ValueError(f"action_index must have shape (B,), got {tuple(action_index.shape)}")
+    if torch.any((action_index < 0) | (action_index >= action_horizon)):
+        raise ValueError(f"action_index must be in [0, {action_horizon})")
+
+    steps = torch.arange(action_horizon, device=target_device)
+    token_mask = steps[None, :] >= action_index[:, None]
+    if action_masks is not None:
+        token_mask = token_mask & action_masks.to(dtype=torch.bool, device=target_device).any(dim=-1)
+    return token_mask
+
+
+def build_rtc_clean_prefix_mask(
+    action_index: Tensor,
+    *,
+    action_horizon: int,
+    frozen_future_steps: int,
+    action_masks: Tensor | None = None,
+) -> Tensor:
+    """Build the clean conditioning window [action_index, action_index + frozen_future_steps)."""
+    if frozen_future_steps < 0:
+        raise ValueError("frozen_future_steps must be non-negative")
+    target_device = action_masks.device if action_masks is not None else action_index.device
+    action_index = torch.as_tensor(action_index, dtype=torch.long, device=target_device)
+    if action_index.ndim == 2 and action_index.shape[1] == 1:
+        action_index = action_index[:, 0]
+    if action_index.ndim != 1:
+        raise ValueError(f"action_index must have shape (B,), got {tuple(action_index.shape)}")
+    if torch.any((action_index < 0) | (action_index >= action_horizon)):
+        raise ValueError(f"action_index must be in [0, {action_horizon})")
+
+    steps = torch.arange(action_horizon, device=target_device)
+    clean_until = torch.clamp(action_index + frozen_future_steps, max=action_horizon)
+    mask = (
+        (action_index[:, None] > 0)
+        & (steps[None, :] >= action_index[:, None])
+        & (steps[None, :] < clean_until[:, None])
+    )
+    if action_masks is None:
+        return mask[:, :, None]
+    return mask[:, :, None] & action_masks.to(dtype=torch.bool, device=target_device)
+
+
+def apply_rtc_clean_constraint(latent: Tensor, prefix_actions: Tensor, clean_mask: Tensor) -> Tensor:
+    """Keep the committed future RTC actions completely clean throughout sampling."""
+    return torch.where(clean_mask, prefix_actions, latent)
+
+
+def build_per_action_flow_time(
+    base_time: Tensor,
+    *,
+    batch_size: int,
+    action_horizon: int,
+    clean_prefix_mask: Tensor | None = None,
+    action_token_masks: Tensor | None = None,
+) -> Tensor:
+    """Expand a sample time to action tokens and mark clean/masked tokens as data time zero."""
+    if base_time.ndim == 1 and base_time.shape == (batch_size,):
+        action_time = base_time[:, None].expand(-1, action_horizon)
+    elif base_time.ndim == 2 and base_time.shape == (batch_size, action_horizon):
+        action_time = base_time
+    else:
+        raise ValueError(
+            f"Action time must have shape ({batch_size},) or ({batch_size}, {action_horizon}), "
+            f"got {tuple(base_time.shape)}"
+        )
+
+    if clean_prefix_mask is not None:
+        clean_token_mask = clean_prefix_mask
+        if clean_token_mask.ndim == 3:
+            clean_token_mask = clean_token_mask.any(dim=-1)
+        if clean_token_mask.shape != action_time.shape:
+            raise ValueError(
+                f"Clean-prefix token mask must have shape {tuple(action_time.shape)}, "
+                f"got {tuple(clean_token_mask.shape)}"
+            )
+        action_time = torch.where(clean_token_mask, torch.zeros_like(action_time), action_time)
+
+    if action_token_masks is not None:
+        if action_token_masks.shape != action_time.shape:
+            raise ValueError(
+                f"Action-token mask must have shape {tuple(action_time.shape)}, "
+                f"got {tuple(action_token_masks.shape)}"
+            )
+        action_time = torch.where(action_token_masks, action_time, torch.zeros_like(action_time))
+    return action_time
 
 
 class FTP1Pytorch(nn.Module):
@@ -441,7 +528,44 @@ class FTP1Pytorch(nn.Module):
             adarms_cond,
             normalized_shape=(adarms_cond.shape[-1],),
         )
+        if adarms_cond_norm.ndim == 3:
+            state_emb_mean = state_emb_mean[:, None, :].expand(-1, adarms_cond_norm.shape[1], -1)
         return torch.cat([state_emb_mean, adarms_cond_norm], dim=-1)
+
+    @staticmethod
+    def _align_action_adarms_cond(
+        adarms_cond: Tensor | None,
+        *,
+        suffix_token_count: int,
+        action_token_count: int,
+    ) -> Tensor | None:
+        """Prepend inert conditions for non-action tokens when time conditioning is per action."""
+        if adarms_cond is None or adarms_cond.ndim == 2:
+            return adarms_cond
+        if adarms_cond.ndim != 3:
+            raise ValueError(f"Action adaRMS condition must have rank 2 or 3, got {adarms_cond.ndim}")
+        if adarms_cond.shape[1] == suffix_token_count:
+            return adarms_cond
+        if adarms_cond.shape[1] != action_token_count:
+            raise ValueError(
+                "Per-action adaRMS condition length must match the action horizon: "
+                f"got {adarms_cond.shape[1]}, expected {action_token_count}"
+            )
+        leading_token_count = suffix_token_count - action_token_count
+        if leading_token_count < 0:
+            raise ValueError(
+                f"Suffix has fewer tokens ({suffix_token_count}) than actions ({action_token_count})"
+            )
+        if leading_token_count == 0:
+            return adarms_cond
+        leading = torch.zeros(
+            adarms_cond.shape[0],
+            leading_token_count,
+            adarms_cond.shape[-1],
+            dtype=adarms_cond.dtype,
+            device=adarms_cond.device,
+        )
+        return torch.cat([leading, adarms_cond], dim=1)
 
     def sample_noise(self, shape, device):
         return torch.normal(
@@ -511,7 +635,13 @@ class FTP1Pytorch(nn.Module):
 
         return embs, pad_masks, att_masks  # (B, N, D), (B, N), (B, N)
 
-    def embed_suffix(self, noisy_actions, timestep, action_index_emb: Tensor | None = None):
+    def embed_suffix(
+        self,
+        noisy_actions,
+        timestep,
+        action_index_emb: Tensor | None = None,
+        action_token_masks: Tensor | None = None,
+    ):
         """Embed state, noisy_actions, timestep to prepare for Expert Gemma processing."""
         embs = []
         pad_masks = []
@@ -519,9 +649,24 @@ class FTP1Pytorch(nn.Module):
 
         # Embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
         # self.action_in_proj.in_features = 32, self.action_in_proj.out_features = action_expert_config.width
-        time_emb = create_sinusoidal_pos_embedding(
-            timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0, device=timestep.device
-        )  # (B, 1024)
+        if timestep.ndim == 1:
+            time_emb = create_sinusoidal_pos_embedding(
+                timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0, device=timestep.device
+            )  # (B, D)
+        elif timestep.ndim == 2:
+            if timestep.shape != noisy_actions.shape[:2]:
+                raise ValueError(
+                    f"Per-action timestep shape must be {tuple(noisy_actions.shape[:2])}, got {tuple(timestep.shape)}"
+                )
+            time_emb = create_sinusoidal_pos_embedding(
+                timestep.reshape(-1),
+                self.action_in_proj.out_features,
+                min_period=4e-3,
+                max_period=4.0,
+                device=timestep.device,
+            ).reshape(*timestep.shape, self.action_in_proj.out_features)
+        else:
+            raise ValueError(f"Timestep must have shape (B,) or (B, T), got {tuple(timestep.shape)}")
         time_emb = time_emb.type(dtype=timestep.dtype)
 
         # Fuse timestep + action information using an MLP
@@ -531,6 +676,18 @@ class FTP1Pytorch(nn.Module):
         action_emb = self._apply_checkpoint(action_proj_func, noisy_actions)
         if action_index_emb is not None:
             action_emb = action_emb + action_index_emb[:, None, :].to(dtype=action_emb.dtype)
+        if action_token_masks is None:
+            action_token_masks = torch.ones(
+                noisy_actions.shape[:2], dtype=torch.bool, device=noisy_actions.device
+            )
+        else:
+            action_token_masks = action_token_masks.to(dtype=torch.bool, device=noisy_actions.device)
+            if action_token_masks.shape != noisy_actions.shape[:2]:
+                raise ValueError(
+                    f"Action-token mask shape must be {tuple(noisy_actions.shape[:2])}, "
+                    f"got {tuple(action_token_masks.shape)}"
+                )
+        action_emb = action_emb * action_token_masks.unsqueeze(-1).to(dtype=action_emb.dtype)
 
         # time MLP (for adaRMS)
         def time_mlp_func(time_emb):
@@ -548,8 +705,8 @@ class FTP1Pytorch(nn.Module):
 
         # embs = [T action tokens], timestamp is an independent adarms_cond token (timestamps transformed through 1 MLP)
 
-        bsize, action_time_dim = action_time_emb.shape[:2]
-        action_time_mask = torch.ones(bsize, action_time_dim, dtype=torch.bool, device=timestep.device)
+        bsize = noisy_actions.shape[0]
+        action_time_mask = action_token_masks
         pad_masks.append(action_time_mask)
 
         # Set attention masks so that image, language and state inputs do not attend to action tokens
@@ -654,9 +811,38 @@ class FTP1Pytorch(nn.Module):
         if time is None:
             time = self.sample_time(actions.shape[0], actions.device)  # (B, )
 
-        time_expanded = time[:, None, None]  # (B, 1, 1)
+        action_token_masks = None
+        if self.use_action_index_condition:
+            action_token_masks = build_indexed_action_token_mask(
+                action_index,
+                action_horizon=self.config.action_horizon,
+                action_masks=action_masks,
+            )
+            clean_prefix_mask = build_rtc_clean_prefix_mask(
+                action_index,
+                action_horizon=self.config.action_horizon,
+                frozen_future_steps=DAIMON_RTC_FROZEN_FUTURE_STEPS,
+                action_masks=action_masks,
+            )
+            # FTP1 uses t=0 for data and t=1 for noise. The committed RTC
+            # window is therefore kept clean while only the postfix is noised.
+            action_time = build_per_action_flow_time(
+                time,
+                batch_size=actions.shape[0],
+                action_horizon=self.config.action_horizon,
+                clean_prefix_mask=clean_prefix_mask,
+                action_token_masks=action_token_masks,
+            )
+            time_expanded = action_time[:, :, None]
+        else:
+            if time.ndim != 1 or time.shape != (actions.shape[0],):
+                raise ValueError(f"Action time must have shape ({actions.shape[0]},), got {tuple(time.shape)}")
+            action_time = time
+            time_expanded = time[:, None, None]  # (B, 1, 1)
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
+        if action_token_masks is not None:
+            x_t = x_t * action_token_masks[:, :, None].to(dtype=x_t.dtype)
         # Invalid layout slots (including all Daimon force channels)
         # must not enter the shared action expert as random diffusion noise.
         x_t = zero_invalid_action_dims(x_t, action_masks)
@@ -664,7 +850,10 @@ class FTP1Pytorch(nn.Module):
 
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(
-            x_t, time, action_index_emb
+            x_t,
+            action_time,
+            action_index_emb,
+            action_token_masks,
         )  # dim=1024 for 300m gemma
         tactile_embs, tactile_pad_masks = self.embed_tactile(
             tactiles, tactile_function_areas, tactile_sensors, tactile_index_emb
@@ -721,6 +910,11 @@ class FTP1Pytorch(nn.Module):
         # - suffix_embs are action tokens (+ optional state tokens for state_input_mode='action_expert'),
         # - timestep is injected via adarms_cond (not an explicit suffix token).
         action_active_tail_tokens = min(self.config.action_horizon, suffix_pad_masks.shape[1])
+        adarms_cond = self._align_action_adarms_cond(
+            adarms_cond,
+            suffix_token_count=suffix_embs.shape[1],
+            action_token_count=action_active_tail_tokens,
+        )
         adarms_cond = self._cast_action_adarms_cond(adarms_cond)
         action_out = self._forward_action_branch_full(
             prefix_embs,
@@ -767,7 +961,7 @@ class FTP1Pytorch(nn.Module):
         vlm_cache: FTP1VLMCache | None = None,
         return_vlm_cache: bool = False,
         rtc_prefix_actions: Tensor | None = None,
-        rtc_frozen_future_steps: int = 2,
+        rtc_frozen_future_steps: int = DAIMON_RTC_FROZEN_FUTURE_STEPS,
     ) -> Tensor | tuple[Tensor, FTP1VLMCache]:
         """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
         if isinstance(num_steps, bool) or not isinstance(num_steps, int) or num_steps < 1:
@@ -801,7 +995,19 @@ class FTP1Pytorch(nn.Module):
             bsize,
             device,
         )
-        rtc_frozen_mask = None
+        action_token_masks = None
+        if self.use_action_index_condition:
+            action_token_masks = build_indexed_action_token_mask(
+                action_index,
+                action_horizon=self.config.action_horizon,
+                action_masks=action_masks,
+            )
+            normalized_action_index = torch.as_tensor(action_index, dtype=torch.long, device=device).reshape(-1)
+            if torch.any(normalized_action_index > 0) and rtc_prefix_actions is None:
+                raise ValueError("Indexed continuation requires rtc_prefix_actions")
+
+        rtc_preserved_mask = None
+        rtc_clean_prefix_mask = None
         if rtc_prefix_actions is not None:
             if action_index is None:
                 raise ValueError("RTC prefix actions require action_index")
@@ -810,13 +1016,19 @@ class FTP1Pytorch(nn.Module):
                 raise ValueError(
                     f"rtc_prefix_actions shape mismatch: got {rtc_prefix_actions.shape}, expected {noise.shape}"
                 )
-            rtc_frozen_mask = build_rtc_frozen_mask(
+            rtc_preserved_mask = build_rtc_preserved_output_mask(
                 action_index,
                 action_horizon=self.config.action_horizon,
                 frozen_future_steps=rtc_frozen_future_steps,
                 action_masks=action_masks,
             ).to(device=device)
-            if not torch.any(rtc_frozen_mask):
+            rtc_clean_prefix_mask = build_rtc_clean_prefix_mask(
+                action_index,
+                action_horizon=self.config.action_horizon,
+                frozen_future_steps=rtc_frozen_future_steps,
+                action_masks=action_masks,
+            ).to(device=device)
+            if not torch.any(rtc_clean_prefix_mask):
                 raise ValueError("RTC prefix actions require a positive action_index")
 
         # get tactile embeddings + masks
@@ -937,11 +1149,24 @@ class FTP1Pytorch(nn.Module):
             past_key_values = vlm_past_key_values
 
         x_t = zero_invalid_action_dims(noise, action_masks)
+        if rtc_clean_prefix_mask is not None:
+            x_t = apply_rtc_clean_constraint(x_t, rtc_prefix_actions, rtc_clean_prefix_mask)
+        if action_token_masks is not None:
+            x_t = x_t * action_token_masks[:, :, None].to(dtype=x_t.dtype)
         for step in range(num_steps):
             time = torch.tensor((num_steps - step) / num_steps, dtype=torch.float32, device=device)
             next_time = torch.tensor((num_steps - step - 1) / num_steps, dtype=torch.float32, device=device)
             dt = next_time - time
-            expanded_time = time.expand(bsize)
+            if action_token_masks is None:
+                expanded_time = time.expand(bsize)
+            else:
+                expanded_time = build_per_action_flow_time(
+                    time.expand(bsize),
+                    batch_size=bsize,
+                    action_horizon=self.config.action_horizon,
+                    clean_prefix_mask=rtc_clean_prefix_mask,
+                    action_token_masks=action_token_masks,
+                )
 
             v_t = self.denoise_step(
                 prefix_pad_masks,
@@ -955,23 +1180,21 @@ class FTP1Pytorch(nn.Module):
                 cached_static_suffix_pad_masks=cached_static_suffix_pad_masks,
                 attn_implementation=attn_impl,
                 action_index_emb=action_index_emb,
+                action_token_masks=action_token_masks,
             )
 
-            # Euler step. Hard RTC inpainting keeps the previous plan on the
-            # executed prefix and the next committed frames at every flow time,
-            # so the final t=0 result is exactly unchanged in that region.
+            # Euler step. Training-time RTC keeps only the still-to-be-executed
+            # committed window clean; already-executed tokens are attention-masked.
             x_t = x_t + dt * v_t
-            if rtc_frozen_mask is not None:
-                x_t = apply_rtc_hard_constraint(
-                    x_t,
-                    next_time,
-                    noise,
-                    rtc_prefix_actions,
-                    rtc_frozen_mask,
-                )
+            if rtc_clean_prefix_mask is not None:
+                x_t = apply_rtc_clean_constraint(x_t, rtc_prefix_actions, rtc_clean_prefix_mask)
+            if action_token_masks is not None:
+                x_t = x_t * action_token_masks[:, :, None].to(dtype=x_t.dtype)
             x_t = zero_invalid_action_dims(x_t, action_masks)
-        if rtc_frozen_mask is not None:
-            x_t = torch.where(rtc_frozen_mask, rtc_prefix_actions, x_t)
+        if rtc_preserved_mask is not None:
+            # Preserve the historical prefix in the returned fixed 30-step
+            # tensor without exposing already-executed tokens to the model.
+            x_t = torch.where(rtc_preserved_mask, rtc_prefix_actions, x_t)
             x_t = zero_invalid_action_dims(x_t, action_masks)
         if not return_vlm_cache:
             return x_t
@@ -995,10 +1218,14 @@ class FTP1Pytorch(nn.Module):
         cached_static_suffix_pad_masks=None,
         attn_implementation: str | None = None,
         action_index_emb: Tensor | None = None,
+        action_token_masks: Tensor | None = None,
     ):
         """Apply one denoising step of the noise `x_t` at a given timestep."""
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(
-            x_t, timestep, action_index_emb
+            x_t,
+            timestep,
+            action_index_emb,
+            action_token_masks,
         )
         use_cached_static_suffix = False
 
@@ -1029,6 +1256,11 @@ class FTP1Pytorch(nn.Module):
             pass
 
         action_active_tail_tokens = min(self.config.action_horizon, suffix_pad_masks.shape[1])
+        adarms_cond = self._align_action_adarms_cond(
+            adarms_cond,
+            suffix_token_count=suffix_embs.shape[1],
+            action_token_count=action_active_tail_tokens,
+        )
         adarms_cond = self._cast_action_adarms_cond(adarms_cond)
         attn_impl = attn_implementation or self._resolve_attn_implementation(for_inference=False)
 

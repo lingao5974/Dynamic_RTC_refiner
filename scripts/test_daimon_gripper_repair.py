@@ -24,6 +24,8 @@ class Harness:
         self.delta = delta
         self.clip = clip
         self.calls = []
+        self.contact_scores = np.ones((3, 30, 2), np.float32)
+        self.repair_calls = []
         self.targets = []
         self.accepted = []
         self.measured = {}
@@ -60,6 +62,7 @@ class Harness:
     def infer_tactile_rtc(self, **kwargs):
         self.calls.append(kwargs)
         actions = np.zeros((30, 120), np.float32)
+        actions[:, -2:] = self.contact_scores[len(self.calls) - 1]
         actions[:, 57] = np.arange(30)
         # Native raw representation is 1/1000 of the mm values used by the driver.
         actions[:, 92] = -0.001
@@ -105,10 +108,11 @@ class Harness:
         # Corrections continue even while the RPC is blocked.
         k = int(tactile["left_left_defm"][-1, 0, 0, 0, 0])
         assert len(self.targets) == k
+        self.repair_calls.append(k)
         return -1.0 if 10 <= k < self.switch else self.delta if k == self.switch else 0.0
 
-    def run(self):
-        execution.execute_chunk(self.policy, self, self, mm_per_raw_unit=1000)
+    def run(self, contact_mode="any"):
+        execution.execute_chunk(self.policy, self, self, mm_per_raw_unit=1000, contact_mode=contact_mode)
         return np.asarray([width for _, width in self.targets])
 
 
@@ -189,6 +193,47 @@ def test_out_of_order_feedback_fails_before_dispatch(monkeypatch):
     with pytest.raises(ValueError, match="control step"):
         h.run()
     assert not h.targets
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_steps"),
+    [("any", [8, 9, 10, 12, 13, 15]), ("both", [10, 13])],
+)
+def test_repair_follows_current_plan_contact_at_dispatch(monkeypatch, mode, expected_steps):
+    h = Harness(monkeypatch, delta=-0.2)
+    cold, updated, _ = h.contact_scores
+    h.contact_scores.fill(0)
+    cold[8:13] = [[0.6, 0.4], [0.49, 0.5], [0.5, 0.5], [0, 0], [0, 1]]
+    cold[14] = [1, 1]
+    updated[13] = [1, 1]
+    updated[15] = [1, 0]
+    h.measured[13] = 14.0
+    widths = h.run(mode)
+    assert h.repair_calls == expected_steps
+    # Touch at step 10 tightened by 1 mm. Step 11 has no contact and retains it.
+    np.testing.assert_allclose(widths[10:12], [18.0, 18.0], atol=1e-6)
+    # Handoff switches contact and plan together; zero new delta at step 14.
+    np.testing.assert_allclose(widths[13:15], [12.8, 11.8], atol=1e-6)
+
+
+@pytest.mark.parametrize("updated_contact", [0, 1])
+def test_rtc_reply_during_repair_uses_new_gate_once(monkeypatch, updated_contact):
+    h = Harness(monkeypatch, switch=14)
+    h.contact_scores[1, 13] = updated_contact
+    h.measured[13] = 14.0
+    predict = h.predict_mm
+
+    def complete_rtc_while_predicting(vlm, tactile):
+        delta = predict(vlm, tactile)
+        if h.repair_calls[-1] == 13:
+            h.release.set()
+            assert h.finished.wait(5)
+        return delta
+
+    h.predict_mm = complete_rtc_while_predicting
+    widths = h.run()
+    assert h.repair_calls.count(13) == 1
+    assert widths[13] == pytest.approx(13.0 - updated_contact)
 
 
 def test_paired_labels_and_independent_head(tmp_path):

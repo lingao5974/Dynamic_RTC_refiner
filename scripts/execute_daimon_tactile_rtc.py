@@ -19,6 +19,12 @@ def main():
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--rtc-every", type=int, default=10)
+    parser.add_argument(
+        "--repair-contact",
+        choices=("any", "both"),
+        default="any",
+        help="Run the repair head when either (any) or both fingers predict contact on the current step.",
+    )
     parser.add_argument("--chunks", type=int, default=1)
     args = parser.parse_args()
     if args.chunks < 1:
@@ -29,7 +35,14 @@ def main():
     module, factory = args.adapter.split(":")
     with getattr(import_module(module), factory)() as robot:
         for _ in range(args.chunks):
-            execute_chunk(policy, robot, repair, mm_per_raw_unit=args.mm_per_raw_unit, rtc_every=args.rtc_every)
+            execute_chunk(
+                policy,
+                robot,
+                repair,
+                mm_per_raw_unit=args.mm_per_raw_unit,
+                rtc_every=args.rtc_every,
+                contact_mode=args.repair_contact,
+            )
 
 
 if __name__ == "__main__":

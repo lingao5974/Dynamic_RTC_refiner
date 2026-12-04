@@ -153,6 +153,13 @@ python scripts/execute_daimon_tactile_rtc.py \
   --device cpu --rtc-every 10 --chunks 1
 ```
 
+冷启动和每次 RTC 都返回 `contact_probabilities` 与 `contact_states`，形状为 `(30, 2)`，列顺序为左、右。
+服务端以预测分数 `>= 0.5` 判定该侧接触。执行端按当前计划的第 `k` 行判断：
+默认 `--repair-contact any` 在任一侧有接触时运行夹爪 MLP；`--repair-contact both` 要求两侧同时接触，
+与参考仓库的推理规则一致。两侧均无接触时，本步额外增量为零，上一步已经生效的累计修正保留至下次交接。
+RTC 交接同时切换动作和接触序列。若回复在 MLP 计算期间到达，当前步按新计划的接触状态决定是否采用该增量。
+这里使用的是主模型预测的接触信号。MLP 的输入仍是 chunk 起点 VLM 特征及本步下发前的左右触觉。
+
 **驱动接入。** 本仓库的 Daimon 服务边界是 WebSocket。原来的 `plot_daimon_raw_client_inference.py`
 和 `eval_daimon_tactile_rtc.py` 是记录回放入口。厂商下发 SDK、实测宽度回读和限速配置由现场提供。
 `--adapter` 工厂返回上下文管理器，进入后提供下面三个方法。

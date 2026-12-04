@@ -59,6 +59,10 @@ If VSCode reports `ModuleNotFoundError: No module named 'torch'`, the launch tar
 原始 `x(0.4)`；异步更新只重跑共享 DiT 的后 4 步。Daimon 的 `gripper` 位于默认动作槽 92，
 反归一化后是相对起点的累计位置变化。`joint_gripper_actions[:,6]` 已经是绝对位置。
 
+执行端按当前下发步读取计划的 `contact_states[k]`（左、右），默认任一侧预测接触即启用修复。
+`--repair-contact both` 可切换为双侧同时接触。接触关闭的步上，新增修正为零；
+RTC 切换后缀时也切换接触状态，以同一步的有效计划决定是否应用修正。
+
 交接时使用执行游标和该步实测宽度，以返回计划的实际参考为锚，一次平移所有未执行帧。
 其后从零累计新修正，驱动限幅后的回执用于消除未执行的修正量。参考仓库的相邻位置差权重与此处监督目标不同。
 部署命令、现场驱动三个方法、单位标定、配对日志格式及 PNG 见[训练与部署说明](../../../scripts_exp_lerobot/daimon/TRAIN_TACTILE_RTC.md#v17-异步执行与独立夹爪修复)。

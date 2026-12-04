@@ -32,7 +32,14 @@ class DispatchAck:
     issued_ns: int
 
 
-def execute_chunk(policy, robot, repair, *, mm_per_raw_unit: float, rtc_every: int = 10):
+def _repair_steps(reply, horizon, contact_mode):
+    states = np.asarray(reply["contact_states"])
+    if states.shape != (horizon, 2) or not np.isin(states, (0, 1)).all():
+        raise ValueError("Expected binary left/right contact_states for each plan step")
+    return states.any(axis=1) if contact_mode == "any" else states.all(axis=1)
+
+
+def execute_chunk(policy, robot, repair, *, mm_per_raw_unit: float, rtc_every: int = 10, contact_mode: str = "any"):
     """Run on the single driver thread. robot owns the control clock and performs limit checks.
 
     start_chunk() -> (cold request, measured g0_mm) from the same sensor snapshot.
@@ -44,6 +51,8 @@ def execute_chunk(policy, robot, repair, *, mm_per_raw_unit: float, rtc_every: i
         raise ValueError("Start the v17 server with --gripper-repair")
     if not np.isfinite(mm_per_raw_unit) or mm_per_raw_unit <= 0 or rtc_every < 1:
         raise ValueError("Need a positive calibrated mm_per_raw_unit and RTC interval")
+    if contact_mode not in ("any", "both"):
+        raise ValueError("contact_mode must be 'any' or 'both'")
     horizon = metadata["action_horizon"]
     dim = metadata["action_dim"]
     slot = metadata["gripper_slot"]
@@ -56,6 +65,7 @@ def execute_chunk(policy, robot, repair, *, mm_per_raw_unit: float, rtc_every: i
     vlm = np.array(cold["gripper_vlm"], copy=True)
     reference = np.array(cold["actions"], copy=True)
     joints = np.array(cold["joint_gripper_actions"][:, :6], copy=True)
+    repair_steps = _repair_steps(cold, horizon, contact_mode)
     if reference.shape != (horizon, dim) or joints.shape != (horizon, 6):
         raise ValueError("Unexpected cold plan layout")
     # reference uses native CSV units. All alignment, repair and limit feedback use mm.
@@ -95,8 +105,11 @@ def execute_chunk(policy, robot, repair, *, mm_per_raw_unit: float, rtc_every: i
                 }
                 pending = worker.submit(policy.infer, request)
 
-            delta_mm = repair.predict_mm(vlm, frame.tactiles)
-            # Poll after repair inference, immediately before committing the next target.
+            # When RTC is in flight, run contact-enabled repair on the old plan.
+            # Its inputs (chunk VLM, current touch) are also valid after handoff.
+            delta_mm = None
+            if pending is not None and not pending.done() and repair_steps[k]:
+                delta_mm = repair.predict_mm(vlm, frame.tactiles)
             if pending is not None and pending.done():
                 try:
                     result = pending.result()
@@ -111,6 +124,7 @@ def execute_chunk(policy, robot, repair, *, mm_per_raw_unit: float, rtc_every: i
                         or result["joint_gripper_actions"].shape != (horizon, 7)
                     ):
                         raise ValueError("Mismatched RTC reply")
+                    repair_steps = _repair_steps(result, horizon, contact_mode)
                     # a=k-1 can fall beyond the requested prefix if RTC is late.
                     # Read the unmodified returned plan, including its actual clamped prefix.
                     d_rtc = result["actions"][:, slot].astype(np.float64) * mm_per_raw_unit
@@ -129,6 +143,10 @@ def execute_chunk(policy, robot, repair, *, mm_per_raw_unit: float, rtc_every: i
                         offset,
                     )
                 pending = None
+            if not repair_steps[k]:
+                delta_mm = 0.0
+            elif delta_mm is None:
+                delta_mm = repair.predict_mm(vlm, frame.tactiles)
             base_mm = g0_mm + aligned_mm[k]
             correction = touch_since_anchor + delta_mm
             target_mm = base_mm + correction

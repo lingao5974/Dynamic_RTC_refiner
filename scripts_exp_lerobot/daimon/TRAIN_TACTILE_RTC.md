@@ -8,7 +8,58 @@
 `t<=0.4` 的样本使用触觉；RTC前缀token的 `t=0` 不会提前开启触觉。混合batch只为后半段
 样本执行触觉编码器与触觉专家的投影／MLP，视觉和动作分支各执行一次。
 
-## 用现有v16权重开启新实验
+## test_chip 训练命令
+
+### 训练 v17 主模型（30000 步）
+
+指定的 `/workspace/mnt/lingao/data/sl_tactile/sl_tactile_change/test_chip` 是 LeRobot v3 归档。
+当前 v17 RTC 加载器读取对应的原始 episode 目录。下方 `DATA_DIR` 中的 2,991 个 episode 都含有
+`robot_change.csv` 和 `sync_index.csv`。本机的 `assets_test_chip_v17` 已有该目录的归一化统计，可直接运行以下命令。
+
+```bash
+cd /workspace/mnt/lingao/model_code/ftp1-policy-dyna-rtc
+unset DATA_DIRS
+export DATA_DIR=/workspace/mnt/lingao/data/sl_tactile/sl_tactile/test_chip
+export ASSETS_BASE_DIR="$PWD/assets_test_chip_v17"
+export CHECKPOINT_BASE_DIR=/workspace/mnt/lingao/checkpoints/vtla_fs/from_code/ftp
+
+NUM_TRAIN_STEPS=30000 \
+EXP_NAME=daimon_tactile_rtc_v17_chip_hold_30k \
+PYTORCH_WEIGHT_PATH="$CHECKPOINT_BASE_DIR/ftp1/daimon_tactile_rtc_late_touch_v17/80000" \
+RTC_HOLD_GRIPPER_PREFIX=true RESUME=false \
+bash scripts_exp_lerobot/daimon/train_daimon_tactile_rtc.sh
+```
+
+本次从 v17 第 80,000 步权重初始化，再训练 30,000 个优化步。默认单机 8 卡，全局 batch size 为 192。权重写入
+`$CHECKPOINT_BASE_DIR/ftp1/daimon_tactile_rtc_v17_chip_hold_30k/<步数>/`。
+`RTC_HOLD_GRIPPER_PREFIX=true` 使 RTC 尚待执行的承诺前缀沿用启动时的夹爪参考值。
+在新机器上首次生成归一化统计时，先执行上述 `cd`、`unset` 和 `export` 各行，再运行
+`bash scripts_exp_lerobot/daimon/compute_norm_stats_daimon.sh`，完成后执行从 `NUM_TRAIN_STEPS=30000` 开始的训练命令。
+
+### 训练独立夹爪修复模块
+
+修复头学习每个控制步额外增加的开合量，标签为 `expert_step_mm - base_step_mm`。
+两项增量须对应同一下发前状态、同一控制步，单位均为毫米。`test_chip` 归档中的
+`action.gripper` 等于同帧实测夹爪位置，缺少这两个配对字段。已有接触标签可用于训练主模型预测接触，
+部署时默认由任一侧预测接触触发修复头。
+
+准备好真实配对日志后，将 `PAIRED_TRAIN_DIR` 设为直接存放训练集 `*.npz` 的目录，每个 chunk 一个文件。
+输入图像和 VLM 特征均取自该步下发前，VLM 特征使用将要部署的主模型权重提取。[完整 NPZ 字段与形状](#修复头的训练数据)
+
+```bash
+cd /workspace/mnt/lingao/model_code/ftp1-policy-dyna-rtc
+export PYTHONPATH="$PWD/src:$PWD/packages/openpi-client/src:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+REPAIR_PT="$PWD/checkpoints/gripper_repair/$(date +%Y%m%d_%H%M%S)/repair.pt"
+
+mkdir -p "$(dirname "$REPAIR_PT")" && \
+  /workspace/mnt/lingao/conda/envs/ftp_policy/bin/python scripts/train_daimon_gripper_repair.py \
+    "${PAIRED_TRAIN_DIR:?请先将 PAIRED_TRAIN_DIR 设为配对 NPZ 目录}" "$REPAIR_PT" \
+    --device cuda:0 --epochs 10
+```
+
+这条命令使用单卡，batch size 为 16。训练完成后将 `$REPAIR_PT` 传给执行端的 `--repair-checkpoint`。
+
+## 历史实验：用现有v16权重开启新实验
 
 以下使用已有的v16第100000步模型权重初始化，重新建立v17训练状态：
 
@@ -142,7 +193,7 @@ python scripts/serve_ftp1_daimon_policy.py \
 ```
 
 执行端也设置上述 `PYTHONPATH`。将 `DAIMON_ADAPTER` 设为现场 Python 驱动工厂的
-`模块:函数`，`REPAIR_PT` 设为下节训练所得的权重，`MM_PER_RAW_UNIT` 设为标定比例。
+`模块:函数`，`REPAIR_PT` 设为独立夹爪修复模块训练所得的权重，`MM_PER_RAW_UNIT` 设为标定比例。
 
 ```bash
 python scripts/execute_daimon_tactile_rtc.py \
@@ -206,13 +257,7 @@ RTC 交接同时切换动作和接触序列。若回复在 MLP 计算期间到�
 | `step`、`dispatch_ns` | `(N,)`，分别为严格递增的零基 chunk 步号和对应下发时间。输入特征的时间须早于或等于下发时间。 |
 | `expert_step_mm`、`base_step_mm` | 两个 `(N,)` 单步增量。仅用于监督，模型输入只取 VLM 和两侧触觉。 |
 
-```bash
-python scripts/train_daimon_gripper_repair.py "$PAIRED_TRAIN_DIR" "$REPAIR_PT" --device cuda:0
-```
-
-主模型沿用现有 v17 权重即可运行。若要用相同的占位规则训练主模型，在原 v17 训练命令上增加
-`RTC_HOLD_GRIPPER_PREFIX=true`。开关默认关闭；开启时只改归一化之前、已屏蔽 loss 的未知夹爪前缀。
-修复头单独训练，当前录制数据无法单独生成上述配对标签。
+主模型沿用现有 v17 权重即可运行。需要重新训练时，可按本文开头的流程分别生成主模型 checkpoint 和修复头权重。[test_chip 训练命令](#test_chip-训练命令)
 
 ### 修改文件索引
 

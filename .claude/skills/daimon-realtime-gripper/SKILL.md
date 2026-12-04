@@ -66,3 +66,13 @@ RTC 切换后缀时也切换接触状态，以同一步的有效计划决定是�
 交接时使用执行游标和该步实测宽度，以返回计划的实际参考为锚，一次平移所有未执行帧。
 其后从零累计新修正，驱动限幅后的回执用于消除未执行的修正量。参考仓库的相邻位置差权重与此处监督目标不同。
 部署命令、现场驱动三个方法、单位标定、配对日志格式及 PNG 见[训练与部署说明](../../../scripts_exp_lerobot/daimon/TRAIN_TACTILE_RTC.md#v17-异步执行与独立夹爪修复)。
+
+`sl_tactile_change/test_chip` 的 LeRobot v3 归档有 2,991 个 episode，共 745,139 行。
+每行包含三个 90 Hz 子帧，状态与动作形状均为 `(3, 15)`。全量比较的 2,235,417 个子帧中，
+`action.gripper` 与同一子帧的 `observation.state.gripper` 全部相等。数据保有两路 30 Hz RGB、
+两路 90 Hz `defm_change` 和接触标签。v17 主模型可使用演示轨迹，现有 RTC 数据入口读取原始 CSV；
+直接使用此归档时需按 LeRobot episode 元数据读取 Parquet 和视频。独立残差头另需与控制步对齐的专家期望增量、
+对应的基础计划及毫米标定；归档中的两条 gripper 列无法提供该配对。
+
+使用当前机器的 `test_chip` 原始 episode 微调 v17 时，先在独立的 `ASSETS_BASE_DIR` 生成与当前数据路径匹配的归一化统计。
+独立夹爪修复头从配对 NPZ 训练，输出供执行端加载的 `repair.pt`。两套启动命令见 [test_chip 训练命令](../../../scripts_exp_lerobot/daimon/TRAIN_TACTILE_RTC.md#test_chip-训练命令)。

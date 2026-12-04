@@ -53,7 +53,7 @@ mkdir -p "$(dirname "$REPAIR_PT")" && \
 
 ## v17 异步执行与独立夹爪修复
 
-![v17 分段去噪、双线程执行和后缀对齐](../../assets/diagrams/ftp1_v17_async_gripper_zh.png)
+![FTP1 v17 分段触觉去噪、RTC 后台更新与接触触发的夹爪修复](../../assets/diagrams/ftp1_v17_contact_rtc_architecture_zh.png)
 
 ### 从数据到驱动的夹爪坐标
 

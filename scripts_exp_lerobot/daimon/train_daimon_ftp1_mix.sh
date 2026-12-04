@@ -304,6 +304,10 @@ TRAIN_ARGS=(
   --ema_decay=0.99
 )
 
+if [ "${RTC_HOLD_GRIPPER_PREFIX:-false}" = "true" ]; then
+  TRAIN_ARGS+=(--rtc_hold_gripper_prefix)
+fi
+
 if [ "${use_wandb}" = "true" ]; then
   TRAIN_ARGS+=(--wandb_enabled)
 else

@@ -476,3 +476,29 @@ def test_late_flow_has_no_early_tactile_path_even_through_clean_prefix(real_expe
 def test_late_flow_cached_and_full_experts_agree(real_experts):
     real_experts.config = replace(real_experts.config, tactile_rtc_late_fusion=True)
     test_real_experts_train_and_reuse_original_split_cache(real_experts)
+
+
+def test_chunk_feature_opt_in_keeps_same_actions(real_experts, monkeypatch):
+    model = real_experts.eval()
+    model.config = replace(model.config, tactile_rtc_late_fusion=True)
+    obs = replace(_observation(), index=None, rtc_prefix_mask=None)
+    noise = torch.randn_like(obs.action_masks)
+    baseline, original = model.sample_actions("cpu", obs, noise=noise, return_flow_cache=True)
+    captured = []
+
+    vlm = model.paligemma_with_expert.paligemma.language_model
+    forward = vlm.forward
+
+    def capture(**kwargs):
+        result = forward(**kwargs)
+        captured.append(result.last_hidden_state)
+        return result
+
+    monkeypatch.setattr(vlm, "forward", capture)
+    actions, cache = model.sample_actions("cpu", obs, noise=noise, return_flow_cache=True, cache_vlm_hidden=True)
+    assert len(captured) == 1
+    mask = cache.vlm_cache.prefix_pad_masks[0]
+    torch.testing.assert_close(cache.vlm_cache.pooled_hidden[0], captured[0][0, mask].float().mean(0))
+    assert original.vlm_cache.pooled_hidden is None
+    torch.testing.assert_close(actions, baseline, atol=0, rtol=0)
+    torch.testing.assert_close(cache.x_split, original.x_split, atol=0, rtol=0)

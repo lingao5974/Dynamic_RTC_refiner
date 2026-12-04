@@ -10,7 +10,8 @@ from openpi.daimon_action_layout import get_daimon_ftp1_layout_indices
 
 
 class FTP1DaimonTactileRTCPolicy(base_policy.BasePolicy):
-    def __init__(self, wrapper, *, single_arm_action_rep_dim=48):
+    def __init__(self, wrapper, *, single_arm_action_rep_dim=48, gripper_repair=False):
+        self._gripper_repair = gripper_repair
         self._wrapper = wrapper
         self._single_arm_action_rep_dim = single_arm_action_rep_dim
         self.reset()
@@ -60,6 +61,7 @@ class FTP1DaimonTactileRTCPolicy(base_policy.BasePolicy):
                 state=state,
                 prompt=str(obs["prompt"]),
                 action_mask=action_mask,
+                cache_vlm_hidden=self._gripper_repair,
             )
             frozen_until = 0
             plan_id = uuid.uuid4().hex
@@ -93,6 +95,11 @@ class FTP1DaimonTactileRTCPolicy(base_policy.BasePolicy):
                 if np.any(supplied[:frozen_until, ~active_slots] != 0):
                     raise ValueError("rtc_prefix_actions must keep inactive action dimensions zero")
                 prefix[:frozen_until] = supplied[:frozen_until]
+            if self._gripper_repair:
+                if not index or "rtc_prefix_actions" not in obs:
+                    raise ValueError("Gripper repair needs index and the executed prefix in original chunk coordinates")
+                # index counts completed steps. Only the unknown gripper references are held.
+                prefix[index:frozen_until, gripper[0]] = prefix[index - 1, gripper[0]]
             if frozen_until == horizon:
                 # The remaining trajectory is already committed. No denoising
                 # or tactile encoding is needed, e.g. index=28 with horizon=30.
@@ -114,11 +121,15 @@ class FTP1DaimonTactileRTCPolicy(base_policy.BasePolicy):
         if committed_prefix is not None:
             actions[:frozen_until] = committed_prefix[:frozen_until]
         probabilities = np.clip(actions[:, contact_slots], 0, 1)
+        context = {}
+        if self._gripper_repair and new_chunk:
+            context["gripper_vlm"] = cache.vlm_cache.pooled_hidden[0].float().cpu().numpy()
         # Commit only after all validation has succeeded.
         self._flow_cache, self._plan_id = cache, plan_id
         self._latest_actions, self._initial_state = actions.copy(), state.copy()
         self._frozen_until = frozen_until
         return {
+            **context,
             "actions": actions,
             "plan_id": plan_id,
             "prediction_from": frozen_until,

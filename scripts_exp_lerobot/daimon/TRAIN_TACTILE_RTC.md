@@ -107,3 +107,127 @@ bash scripts_exp_lerobot/daimon/train_daimon_tactile_rtc.sh
 保存间隔20000步，在原17.87秒/步的速度下首个检查点需要约99小时。
 可在上述命令中加 `DRY_RUN=true` 先检查参数。显式设置
 `DAIMON_VIDEO_BACKEND=episode_cache` 可回到整段解码方式。
+
+## v17 异步执行与独立夹爪修复
+
+![v17 分段去噪、双线程执行和后缀对齐](../../assets/diagrams/ftp1_v17_async_gripper_zh.png)
+
+### 从数据到驱动的夹爪坐标
+
+| 环节 | 第 k 步夹爪通道的含义 |
+| --- | --- |
+| 原始记录 | `robot_change.csv.gripper` 为连续位置值。数据集按 `sample_index` 对齐，90 Hz 每三行取第 0 行组成 30 Hz 控制时间轴。state 和动作位置轨迹都来自该列。 |
+| 主模型训练 | `raw_actions[k, :7] -= raw_state` 得到相对同一起点的累计量。默认 120 维布局中，关节占 57–62，夹爪占 92，接触占 118、119（均为零基）。v17 的 state 和动作连续通道使用 z-score。 |
+| 服务返回 | `actions[:, 92]` 是反归一化后的累计量，单位沿用 CSV。`joint_gripper_actions[:, 6]` 已加回起始 state，可直接作为原始坐标中的绝对目标。两种输出使用同一份计划。 |
+| 执行端 | 六个关节取已解码的 `joint_gripper_actions[:, :6]`。夹爪单独取 `actions[:, gripper_slot]`，乘标定比例后在毫米下对齐，再加回起点实测宽度一次。后续 RTC 输入在执行端换回 CSV 相对单位，服务的 `normalize_action_for_rtc` 负责转换回模型空间。 |
+
+Daimon 采用数值减小为闭合、增大为张开；参考仓库的接触阶段分类也按负的位置变化识别收紧。
+原始 CSV 表头和 checkpoint 归一化文件都没有声明该列的长度单位。样本中可见 `0.100000000`，
+仅凭该值不能确定毫米比例。部署前用同一装置的两点标定计算
+`mm_per_raw_unit = (width2_mm - width1_mm) / (raw2 - raw1)`。这里支持正斜率的线性位置标定，
+起点的绝对零位由同一观测中的 `g0_mm` 给出。确认原始列以米计时比例为 1000，以毫米计时为 1。
+驱动原生寄存器的方向和非线性换算由现场适配器处理。
+
+### 启动服务与执行端
+
+在本仓库根目录和 FTP1 Python 环境中运行。服务与执行端可以分机；执行端加载独立修复头。
+下例使用本机已有的 v17 第 80000 步权重。不开 `--gripper-repair` 就走原有服务协议。
+
+```bash
+export PYTHONPATH="$PWD/src:$PWD/packages/openpi-client/src:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export OPENPI_DATA_HOME=/workspace/mnt/lingao/checkpoints/pretrained/openpi
+V17=/workspace/mnt/lingao/checkpoints/vtla_fs/from_code/ftp/ftp1/daimon_tactile_rtc_late_touch_v17/80000
+python scripts/serve_ftp1_daimon_policy.py \
+  --checkpoint_dir "$V17" --device cuda:0 --port 8000 --gripper-repair
+```
+
+执行端也设置上述 `PYTHONPATH`。将 `DAIMON_ADAPTER` 设为现场 Python 驱动工厂的
+`模块:函数`，`REPAIR_PT` 设为下节训练所得的权重，`MM_PER_RAW_UNIT` 设为标定比例。
+
+```bash
+python scripts/execute_daimon_tactile_rtc.py \
+  --host "${POLICY_HOST:-127.0.0.1}" --port 8000 \
+  --adapter "${DAIMON_ADAPTER:?设置驱动工厂}" \
+  --repair-checkpoint "${REPAIR_PT:?设置修复头权重}" \
+  --mm-per-raw-unit "${MM_PER_RAW_UNIT:?设置实测标定比例}" \
+  --device cpu --rtc-every 10 --chunks 1
+```
+
+**驱动接入。** 本仓库的 Daimon 服务边界是 WebSocket。原来的 `plot_daimon_raw_client_inference.py`
+和 `eval_daimon_tactile_rtc.py` 是记录回放入口。厂商下发 SDK、实测宽度回读和限速配置由现场提供。
+`--adapter` 工厂返回上下文管理器，进入后提供下面三个方法。
+`ControlFrame` 与 `DispatchAck` 均从 `openpi_client.daimon_rtc_execution` 导入。
+
+| 方法 | 现场驱动需要提供的值 |
+| --- | --- |
+| `start_chunk()` | 返回 `(request, g0_mm)`。同一次采样读取原始单位的 6 关节 + 夹爪 state 和物理开度。请求含 `state`、`prompt`、`images`、`tactiles`。两路 RGB 键为 `camera_front_rgb_0`、`camera_left_rgb_0`。 |
+| `observe(plan_id, k)` | 在 30 Hz 驱动控制节拍返回 `ControlFrame(plan_id, completed, width_mm, feedback_ns, left_ns, right_ns, tactiles)`。`completed=k` 来自驱动已执行步计数，宽度对应上一步执行之后；首次为 0。不要预排后续命令。每侧上报最新的 6 帧 30 Hz 历史，按旧到新排列，键为 `left_left_defm`、`left_right_defm`，各为 `uint8 RGB (6, 1, 224, 224, 3)` 的 `defm_change`。chunk 起点历史不足时按训练规则向前重复最早帧。 |
+| `dispatch(plan_id, k, joints, target_mm, *, base_mm)` | 对同一份开度、速度限幅状态，分别求基础目标和修正目标的可达宽度。基础目标只做无副作用的试算；将六个绝对关节目标及修正目标下发一次。返回 `DispatchAck(实际接受的目标宽度_mm, 同步限幅后的基础宽度_mm, 下发时刻_ns)`。实测位置在下一个 `observe` 回读。驱动按 `(plan_id, k)` 区分命令，回执不明确时停止并核对控制游标。 |
+
+全部时间戳使用执行机的同一 `time.monotonic_ns()` 时基；设备时钟需在适配器同步。
+`left_ns/right_ns` 是左右最新帧的实际采集时间。传入的缓冲区在当前控制步内应保持一致。
+执行线程独占下发和步计数。每个 chunk 最多一个在途 RTC 请求，后台线程只持有请求快照。
+末步之后丢弃该 chunk 未用的迟到结果；同一 WebSocket 在前一请求结束后才开始下一 chunk。
+
+### 一次交接的计算
+
+1. 冷启动缓存图文 K/V、起点状态、原始 `x(0.4)`；开启修复时，同一次 VLM 前向对末层有效 token 做均值池化，返回 `gripper_vlm`。前 6 步的起始时间是 1.0 到 0.5。0.4、0.3、0.2、0.1 这 4 步由同一 DiT 增读触觉 K/V。
+2. 协议 `index` 是已执行步数，也是下一未发步的零基索引。`index=10, delay=3` 时冻结 Python 切片 `[:13]`。夹爪在 `[10:13]` 填上 `[9]` 的实测相对参考值，六个关节仍用旧计划。服务返回的 `actions` 保留实际采用的前缀。后台从原始分界噪声重跑后四步，执行线程同时逐步读取最新左右触觉、计算单步增量并下发。
+3. 令 `k` 为返回时首个未发步、`a=k-1`。在毫米下只算一次 `offset = (width_mm[a] - g0_mm) - d_rtc[a]`，只更新 `aligned[k:] = d_rtc[k:] + offset`。若 `a` 已超出冻结边界，取返回计划在真实 `a` 的预测值。此次交接将累计修正清零。
+4. 每次下发使用 `base = g0_mm + aligned[k]`、`correction = touch_since_anchor + delta_touch[k]`、`target = base + correction`。驱动限幅后，用实际接受宽度减去同状态限幅后的基础宽度，再限制在此次申请修正的符号和幅值内。两者同时卡在同一边界时保留零修正。单纯基础轨迹触及限幅时，累计量不会凭空增加。下一次交接用新实测点重新对齐。
+
+| 数值验收（mm） | 结果 |
+| --- | --- |
+| 起点 20，第 13 帧参考 19、实测 14 | `offset = (14−20)−(−1) = −5` |
+| 第 14、15 帧相对预测 −2、−3 | 对齐后 −7、−8；加回起点为 **13、12** |
+| 第 14、15 帧新增修正 −0.2、0 | 未限幅目标 **12.8、11.8** |
+| 第 13、14 帧参考相同，新修正为 0 | 首个目标 **14** |
+| 第 16 帧才执行完并交接 | 从第 17 帧下发，锚点随实际游标移动 |
+
+### 修复头的训练数据
+
+修复头复用 `ftp1-policy-fs` 的设计：最新左右触觉经过共享 ViT 和 CLS 池化，按固定左右顺序与投影后的当前 chunk VLM 特征拼接，再经 MLP 输出一个标量。此处独立权重的语义为 **每控制步额外增加的毫米数**，使用独立 checkpoint 格式。参考仓库的 `next_pos_minus_current_pos` 权重训练目标不同。
+
+检查的 v17 原始 episode 有位置、接触和同步帧号，缺少**同一下发前状态的专家期望单步增量与对应基础计划单步增量**。简单的位置差、接触标签或限幅后的执行误差均不能直接充当额外修正标签。收集配对数据时记录 episode、chunk/计划版本、控制步、当时生效的基础计划、专家目标与各路采集/下发时刻。在同一前序状态、同一控制时间间隔和同一物理方向计算两者增量，标签为 `expert_step_mm - base_step_mm`。已累计的触觉修正不能重复算入本步标签。按 episode 划分训练与验证集，训练目录仅放训练集。
+
+训练入口接受每个 chunk 一份 NPZ，包含以下字段。所有时间为同一单调时基的有符号整数纳秒。N 为该 chunk 中存在有效配对的步数。
+
+| 字段 | 形状与来源 |
+| --- | --- |
+| `vlm`、`vlm_ns` | `(D,)` 和标量。采用与部署一致的冻结 v17 权重，在真实 chunk 起点获得的 `gripper_vlm` 及其可用时刻。80000 步权重的 D=2048。 |
+| `tactile_rgb`、`left_ns`、`right_ns` | `(N,2,224,224,3)` 的 uint8 左、右最新 RGB 帧，及各自 `(N,)` 采集时间。 |
+| `step`、`dispatch_ns` | `(N,)`，分别为严格递增的零基 chunk 步号和对应下发时间。输入特征的时间须早于或等于下发时间。 |
+| `expert_step_mm`、`base_step_mm` | 两个 `(N,)` 单步增量。仅用于监督，模型输入只取 VLM 和两侧触觉。 |
+
+```bash
+python scripts/train_daimon_gripper_repair.py "$PAIRED_TRAIN_DIR" "$REPAIR_PT" --device cuda:0
+```
+
+主模型沿用现有 v17 权重即可运行。若要用相同的占位规则训练主模型，在原 v17 训练命令上增加
+`RTC_HOLD_GRIPPER_PREFIX=true`。开关默认关闭；开启时只改归一化之前、已屏蔽 loss 的未知夹爪前缀。
+修复头单独训练，当前录制数据无法单独生成上述配对标签。
+
+### 修改文件索引
+
+| 路径 | 改动 |
+| --- | --- |
+| `src/openpi/models_pytorch/ftp1_pytorch.py`、`src/openpi/policies/ftp1_inference_wrapper.py` | 冷启动可选缓存 VLM 末层池化值，复用 v17 分段采样和反归一化 |
+| `src/openpi/policies/daimon_tactile_rtc_policy.py`、`scripts/serve_ftp1_daimon_policy.py` | 服务开关、能力元数据、夹爪前缀占位及原样返回 |
+| `src/openpi/models_pytorch/daimon_gripper_repair.py`、`scripts/train_daimon_gripper_repair.py` | 独立修复头、因果配对数据读取和训练 |
+| `packages/openpi-client/src/openpi_client/daimon_rtc_execution.py`、`scripts/execute_daimon_tactile_rtc.py` | 异步请求、控制游标、毫米制交接、限幅回执和驱动适配入口 |
+| `src/openpi/dataset_daimon_tactile_rtc.py`、`src/openpi/training/config.py` | 主模型训练时可选持平未知夹爪前缀 |
+| 本目录 `train_daimon_ftp1_mix.sh`、`train_daimon_ftp1_mix_2node_16gpu.sh`、`launch_daimon_ftp1_mix_2node_16gpu.sh` | 单机、双机训练透传前缀开关 |
+| `scripts/test_daimon_gripper_repair.py`、`src/openpi/dataset_daimon_tactile_rtc_test.py`、`src/openpi/models_pytorch/ftp1_tactile_rtc_integration_test.py` | 回归测试覆盖执行端、训练占位、模型缓存及默认行为 |
+| 本文件、`.claude/skills/daimon-realtime-gripper/SKILL.md`、`assets/diagrams/ftp1_v17_async_gripper_zh.png` | 部署说明、项目知识索引和中文原理图 |
+
+### 离线验证
+
+```bash
+python -m pytest --strict-markers -m "not manual"
+```
+
+执行端回归用两个独立线程和可控返回时刻，检查真实切换游标、夹爪与关节前缀、连续交接、双向限幅和表中毫米数值。
+部署兼容性另用 v17/80000 权重验证：原分支与当前分支分别启动默认 WebSocket 服务，
+固定相同输入和随机种子，冷启动及 RTC 返回的动作、绝对关节与夹爪目标、接触概率及状态逐元素相等。
+开启修复时，使用 `episode_20260917_092824` 的真实观测和仅用于测试的零输出头，经执行入口完成 30 个离线下发步及两次异步交接。
+真实机械限速、反馈延迟、控制周期和训练后修复效果仍需在现场验证。

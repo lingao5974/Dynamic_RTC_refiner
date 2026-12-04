@@ -254,3 +254,13 @@ def test_normalization_matches_ordinary_chunk_start_population_stats(rtc_dataset
         params = rtc_dataset.norm_stats["params"][key]
         np.testing.assert_allclose(params["mean"], values.mean(axis=0), atol=1e-6)
         np.testing.assert_allclose(params["std"], values.std(axis=0), atol=1e-6)
+
+
+def test_training_holds_only_unobserved_gripper_refs_before_normalization(rtc_dataset):
+    baseline = rtc_dataset.get_rtc_sample(3, update_step=10, delay=3)
+    rtc_dataset.data_config.rtc_hold_gripper_prefix = True
+    sample = rtc_dataset.get_rtc_sample(3, update_step=10, delay=3)
+    expected = baseline["actions"].copy()
+    expected[10:13, 92] = expected[9, 92]
+    np.testing.assert_array_equal(sample["actions"], expected)
+    np.testing.assert_array_equal(sample["action_loss_weight"], baseline["action_loss_weight"])

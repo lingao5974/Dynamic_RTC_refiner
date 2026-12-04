@@ -20,6 +20,7 @@ for _path in (
 
 from openpi.daimon_action_layout import DAIMON_TACTILE_RTC_ACTION_COLUMNS  # noqa: E402
 from openpi.daimon_action_layout import DAIMON_TACTILE_RTC_LAYOUT_VERSION  # noqa: E402
+from openpi.daimon_action_layout import get_daimon_ftp1_layout_indices  # noqa: E402
 
 
 def _positive_int(value: str) -> int:
@@ -126,6 +127,9 @@ def main() -> None:
     parser.add_argument("--single_arm_action_rep_dim", type=int, default=None)
     parser.add_argument("--reserved_action_dim", type=int, default=None)
     parser.add_argument("--skip_normalization", action="store_true")
+    parser.add_argument(
+        "--gripper-repair", action="store_true", help="Expose v17 chunk features for the execution-side repair head"
+    )
     args = parser.parse_args()
 
     init_logging()
@@ -137,6 +141,13 @@ def main() -> None:
         num_inference_steps=args.num_inference_steps,
         skip_normalization=args.skip_normalization,
     )
+    if args.gripper_repair and (
+        args.skip_normalization
+        or args.num_inference_steps != 10
+        or not getattr(wrapper.model_config, "tactile_rtc_late_fusion", False)
+        or wrapper.model_config.tactile_rtc_split_time != 0.4
+    ):
+        raise ValueError("Gripper repair requires v17 late fusion, 10 steps, split 0.4 and action normalization")
     saved_contract = _load_checkpoint_action_contract(wrapper.ckpt_dir)
     _validate_tactile_rtc_model_contract(wrapper.model_config)
     action_joint_rep = _resolve_checkpoint_contract_value(
@@ -208,7 +219,20 @@ def main() -> None:
             "image_size": next(iter(wrapper.tactile_key_shape_map.values()))[-3],
         }
     )
-    policy_factory = partial(FTP1DaimonTactileRTCPolicy, wrapper, single_arm_action_rep_dim=single_arm_action_rep_dim)
+    if args.gripper_repair:
+        _, (gripper_slot,) = get_daimon_ftp1_layout_indices(single_arm_action_rep_dim)
+        wrapper.require_normalization(
+            ("state", "actions"),
+            feature_indices={"state": gripper_slot, "actions": gripper_slot},
+            purpose="Physical gripper repair",
+        )
+        metadata.update(gripper_repair=True, gripper_slot=gripper_slot)
+    policy_factory = partial(
+        FTP1DaimonTactileRTCPolicy,
+        wrapper,
+        single_arm_action_rep_dim=single_arm_action_rep_dim,
+        gripper_repair=args.gripper_repair,
+    )
     WebsocketPolicyServer(
         host=args.host,
         port=args.port,

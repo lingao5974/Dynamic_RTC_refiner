@@ -677,6 +677,7 @@ class MultiZarrDataConfig(DataConfig):
 class DaimonLeRobotDataConfig(DataConfig):
     tactile_rtc: bool = False
     rtc_max_delay: int = 3
+    rtc_hold_gripper_prefix: bool = False
     assets_dirs: pathlib.Path = tyro.MISSING
     data_dir: str = "/home/iflytek/work/tactile_lerobot/lerobot_dataset"
     lerobot_data_dir: str = "/home/iflytek/work/tactile_lerobot/lerobot_dataset"
@@ -785,6 +786,7 @@ class FTP1TrainConfig(TrainConfig):
     image_size: int = 224
     tactile_history_frames: int = 6
     rtc_max_delay: int = 3
+    rtc_hold_gripper_prefix: bool = False
     tactile_modality: str = "defm"
     tactile_sensor_name: str = "daimon"
     max_episode_cache_size: int = 2
@@ -877,6 +879,7 @@ class FTP1TrainConfig(TrainConfig):
                 DaimonLeRobotDataConfig(
                     tactile_rtc=bool(getattr(self.model, "tactile_rtc", False)),
                     rtc_max_delay=self.rtc_max_delay,
+                    rtc_hold_gripper_prefix=self.rtc_hold_gripper_prefix,
                     data_dir=direct_data_dir,
                     lerobot_data_dir=direct_data_dir,
                     data_dirs=self.data_dirs,

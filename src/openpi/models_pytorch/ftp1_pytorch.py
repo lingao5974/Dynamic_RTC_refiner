@@ -35,6 +35,7 @@ class FTP1VLMCache:
     prefix_pad_masks: Tensor
     prefix_position_ids: Tensor
     model_id: int
+    pooled_hidden: Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -851,6 +852,7 @@ class FTP1Pytorch(nn.Module):
         rtc_prefix_actions: Tensor | None = None,
         flow_cache: FTP1FlowCache | None = None,
         return_flow_cache: bool = False,
+        cache_vlm_hidden: bool = False,
         rtc_prefix_mask: Tensor | None = None,
     ) -> Tensor | tuple[Tensor, FTP1VLMCache | FTP1FlowCache]:
         """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
@@ -878,6 +880,9 @@ class FTP1Pytorch(nn.Module):
             rtc_prefix_actions = observation.actions
 
         split_step = None
+        if cache_vlm_hidden and (not return_flow_cache or vlm_cache is not None):
+            raise ValueError("Pool VLM features only when creating a new chunk")
+        pooled_hidden = None
         if flow_cache is not None and return_flow_cache:
             raise ValueError("The split cache is created once at the chunk start")
         late_tactile = getattr(self.config, "tactile_rtc_late_fusion", False)
@@ -983,13 +988,21 @@ class FTP1Pytorch(nn.Module):
                 prefix_layout.att_2d_masks,
                 dtype=self._get_vlm_branch_dtype(),
             )
-            _, vlm_past_key_values = self.paligemma_with_expert.forward(
+            prefix_outputs, vlm_past_key_values = self.paligemma_with_expert.forward(
                 attention_mask=prefix_att_2d_masks_4d,
                 position_ids=prefix_layout.position_ids,
                 past_key_values=None,
                 inputs_embeds=[prefix_embs, None, None] if self.use_tactile_expert_branch else [prefix_embs, None],
                 use_cache=True,
             )
+            if cache_vlm_hidden:
+                # Same valid-token mean as ftp1-policy-fs, from the existing VLM pass.
+                valid = prefix_pad_masks.bool()
+                if not valid.any(dim=1).all():
+                    raise ValueError("Empty VLM prefix")
+                hidden = torch.where(valid[..., None], prefix_outputs[0].float(), 0.0)
+                pooled_hidden = (hidden.sum(dim=1) / valid.sum(dim=1, keepdim=True)).detach()
+            del prefix_outputs
             prefix_position_ids = prefix_layout.position_ids
         else:
             vlm_past_key_values = vlm_cache.past_key_values
@@ -1080,6 +1093,7 @@ class FTP1Pytorch(nn.Module):
                 prefix_pad_masks=prefix_pad_masks.detach().clone(),
                 prefix_position_ids=prefix_position_ids.detach().clone(),
                 model_id=id(self),
+                pooled_hidden=pooled_hidden,
             )
             return x_t, FTP1FlowCache(
                 saved_vlm, x_split, _snapshot_flow_observation(observation), split_time, num_steps

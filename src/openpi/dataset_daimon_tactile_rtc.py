@@ -196,6 +196,10 @@ class DaimonTactileRTCDataset(DaimonLeRobotDataset):
         state, _ = self._map_state_to_ftp1_layout(raw_state)
         action_indices = np.minimum(np.arange(frame_idx, frame_idx + self.action_horizon), info.length_30hz - 1)
         raw_actions = self._convert_actions_to_configured_joint_rep(raw_state, episode["robot_actions"][action_indices])
+        if update_step and getattr(self.data_config, "rtc_hold_gripper_prefix", False):
+            # Replace only the unknown, zero-loss gripper references before normalization.
+            gripper = DAIMON_STATE_COLUMNS.index("gripper")
+            raw_actions[update_step:frozen_until, gripper] = raw_actions[update_step - 1, gripper]
         actions, action_mask = self._map_action_to_ftp1_layout(raw_actions)
         loss_weight = action_mask.copy()
         loss_weight[:frozen_until] = 0

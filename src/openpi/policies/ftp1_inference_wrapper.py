@@ -1033,6 +1033,7 @@ class FTP1InferenceWrapper:
         *,
         tactiles,
         flow_cache=None,
+        cache_vlm_hidden=False,
         rtc_prefix_actions=None,
         rtc_prefix_mask=None,
         images=None,
@@ -1124,6 +1125,7 @@ class FTP1InferenceWrapper:
             num_steps=self.num_inference_steps,
             flow_cache=flow_cache,
             return_flow_cache=flow_cache is None,
+            cache_vlm_hidden=cache_vlm_hidden,
             rtc_prefix_actions=prefix,
             rtc_prefix_mask=prefix_mask,
         )

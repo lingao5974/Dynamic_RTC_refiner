@@ -51,3 +51,14 @@ Run the focused unit tests in `ftp1_realtime_gripper_planner_test.py`, `dataset_
 For breakpoint-level debugging on a 12 GB GPU, use `scripts/debug_ftp1_realtime_gripper_train.py`. It replaces the frozen VLA and dataset with fixed synthetic nominal actions, K/V, state, tactile images, and a small correction target, but calls the real planner forward, nominal upsampling, suffix mask, and MSE+L1 loss. Its defaults use batch 1, AMP, a 128-wide two-layer planner, and a 64-wide two-layer tactile encoder while preserving the production 30/90-step and 224-image contracts. Use a smaller `--image-size` only for CPU smoke tests; do not treat its synthetic convergence as model-quality validation.
 
 If VSCode reports `ModuleNotFoundError: No module named 'torch'`, the launch target is using the system Python rather than the project Conda environment. Set the launch configuration's `python` field to the environment's absolute Python executable (locally `/home/iflytek/anaconda3/envs/ftp/bin/python`; on another machine use that machine's actual environment path), then restart the debug session.
+
+## v17 分段 RTC 部署
+
+本分支 v17 使用 30 Hz 控制游标。服务通过 `--gripper-repair` 在 chunk 起点返回一次池化的 VLM 末层特征；
+执行机独立读取本步下发前的左右触觉，预测毫米制单步额外修正。v17 保留原图文 K/V、起点条件和
+原始 `x(0.4)`；异步更新只重跑共享 DiT 的后 4 步。Daimon 的 `gripper` 位于默认动作槽 92，
+反归一化后是相对起点的累计位置变化。`joint_gripper_actions[:,6]` 已经是绝对位置。
+
+交接时使用执行游标和该步实测宽度，以返回计划的实际参考为锚，一次平移所有未执行帧。
+其后从零累计新修正，驱动限幅后的回执用于消除未执行的修正量。参考仓库的相邻位置差权重与此处监督目标不同。
+部署命令、现场驱动三个方法、单位标定、配对日志格式及 PNG 见[训练与部署说明](../../../scripts_exp_lerobot/daimon/TRAIN_TACTILE_RTC.md#v17-异步执行与独立夹爪修复)。

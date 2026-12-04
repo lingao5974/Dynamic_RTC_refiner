@@ -1,20 +1,6 @@
-# Daimon Tactile RTC v17：0.4以下接入触觉
+# test_chip 训练命令
 
-每个chunk首次生成时，`1→0.4` 仅使用视觉、prompt和初始state，`0.4→0` 接入触觉。
-默认10步Euler采样：前6步不编码／访问触觉；在后4步开始前编码一次触觉并缓存其K/V。
-后续触觉更新继续复用原始 `x_0.4`，只运行后4步，RTC已承诺前缀保持不变。
-
-训练仍是单次forward、一次flow time采样和原来的后缀loss。全局 `t>0.4` 的样本不使用触觉，
-`t<=0.4` 的样本使用触觉；RTC前缀token的 `t=0` 不会提前开启触觉。混合batch只为后半段
-样本执行触觉编码器与触觉专家的投影／MLP，视觉和动作分支各执行一次。
-
-## test_chip 训练命令
-
-### 训练 v17 主模型（30000 步）
-
-指定的 `/workspace/mnt/lingao/data/sl_tactile/sl_tactile_change/test_chip` 是 LeRobot v3 归档。
-当前 v17 RTC 加载器读取对应的原始 episode 目录。下方 `DATA_DIR` 中的 2,991 个 episode 都含有
-`robot_change.csv` 和 `sync_index.csv`。本机的 `assets_test_chip_v17` 已有该目录的归一化统计，可直接运行以下命令。
+## 训练 FTP1 v17 主模型（30000 步）
 
 ```bash
 cd /workspace/mnt/lingao/model_code/ftp1-policy-dyna-rtc
@@ -30,21 +16,9 @@ RTC_HOLD_GRIPPER_PREFIX=true RESUME=false \
 bash scripts_exp_lerobot/daimon/train_daimon_tactile_rtc.sh
 ```
 
-本次从 v17 第 80,000 步权重初始化，再训练 30,000 个优化步。默认单机 8 卡，全局 batch size 为 192。权重写入
-`$CHECKPOINT_BASE_DIR/ftp1/daimon_tactile_rtc_v17_chip_hold_30k/<步数>/`。
-`RTC_HOLD_GRIPPER_PREFIX=true` 使 RTC 尚待执行的承诺前缀沿用启动时的夹爪参考值。
-在新机器上首次生成归一化统计时，先执行上述 `cd`、`unset` 和 `export` 各行，再运行
-`bash scripts_exp_lerobot/daimon/compute_norm_stats_daimon.sh`，完成后执行从 `NUM_TRAIN_STEPS=30000` 开始的训练命令。
+## 训练独立夹爪修复模块
 
-### 训练独立夹爪修复模块
-
-修复头学习每个控制步额外增加的开合量，标签为 `expert_step_mm - base_step_mm`。
-两项增量须对应同一下发前状态、同一控制步，单位均为毫米。`test_chip` 归档中的
-`action.gripper` 等于同帧实测夹爪位置，缺少这两个配对字段。已有接触标签可用于训练主模型预测接触，
-部署时默认由任一侧预测接触触发修复头。
-
-准备好真实配对日志后，将 `PAIRED_TRAIN_DIR` 设为直接存放训练集 `*.npz` 的目录，每个 chunk 一个文件。
-输入图像和 VLM 特征均取自该步下发前，VLM 特征使用将要部署的主模型权重提取。[完整 NPZ 字段与形状](#修复头的训练数据)
+先将 `PAIRED_TRAIN_DIR` 设为真实配对 NPZ 所在目录，每个 chunk 一个文件。当前 `test_chip` 归档缺少修复量标签。
 
 ```bash
 cd /workspace/mnt/lingao/model_code/ftp1-policy-dyna-rtc
@@ -57,107 +31,23 @@ mkdir -p "$(dirname "$REPAIR_PT")" && \
     --device cuda:0 --epochs 10
 ```
 
-这条命令使用单卡，batch size 为 16。训练完成后将 `$REPAIR_PT` 传给执行端的 `--repair-checkpoint`。
+## 数据和输出
 
-## 历史实验：用现有v16权重开启新实验
+**主模型。** 指定的 `/workspace/mnt/lingao/data/sl_tactile/sl_tactile_change/test_chip` 是 LeRobot v3 归档。v17 RTC 加载器读取对应的原始 episode 目录，即命令中的 `DATA_DIR`。其中 2,991 个 episode 均含 `robot_change.csv` 和 `sync_index.csv`。本机已有归一化统计。在新机器上首次生成统计时，执行主模型代码块中的 `cd`、`unset` 和 `export` 各行，再运行 `bash scripts_exp_lerobot/daimon/compute_norm_stats_daimon.sh`。
 
-以下使用已有的v16第100000步模型权重初始化，重新建立v17训练状态：
+主模型从 v17 第 80,000 步权重初始化，默认单机 8 卡、全局 batch size 192，再训练 30,000 个优化步。`RTC_HOLD_GRIPPER_PREFIX=true` 使 RTC 尚待执行的承诺前缀沿用启动时的夹爪参考值。权重写入 `$CHECKPOINT_BASE_DIR/ftp1/daimon_tactile_rtc_v17_chip_hold_30k/<步数>/`。
 
-```bash
-cd /workspace/mnt/lingao/model_code/ftp1-policy
+**夹爪修复模块。** 标签为同一下发前状态、同一控制步的 `expert_step_mm - base_step_mm`。`test_chip` 中的 `action.gripper` 等于同帧实测位置，缺少这两个毫米制配对字段。部署时默认由任一侧预测接触触发修复。训练输入取下发前的左右触觉，并用将要部署的主模型提取当前 chunk 的 VLM 特征。上述命令使用单卡、batch size 16，输出的 `$REPAIR_PT` 供执行端的 `--repair-checkpoint` 加载。[完整 NPZ 字段与形状](#修复头的训练数据)
 
-RESUME=false \
-EXP_NAME=daimon_tactile_rtc_late_touch_v17 \
-PYTORCH_WEIGHT_PATH=/workspace/mnt/lingao/code/checkpoints/ftp/ftp1/daimon_tactile_rtc_contact_v16/100000 \
-LOG_INTERVAL=500 \
-VAL_INTERVAL=50000 \
-USE_EPISODE_BATCH_SAMPLER=false \
-bash scripts_exp_lerobot/daimon/train_daimon_tactile_rtc.sh
-```
+## v17 分段去噪
 
-首次启动前可在同一条命令中增加 `DRY_RUN=true`，只打印命令、不启动训练。
-不设置 `PYTORCH_WEIGHT_PATH` 时，脚本沿用原先的默认初始化权重路径。
+每个chunk首次生成时，`1→0.4` 仅使用视觉、prompt和初始state，`0.4→0` 接入触觉。
+默认10步Euler采样：前6步不编码／访问触觉；在后4步开始前编码一次触觉并缓存其K/V。
+后续触觉更新继续复用原始 `x_0.4`，只运行后4步，RTC已承诺前缀保持不变。
 
-## 继续v17实验
-
-待v17生成完整检查点后，用相同配置续训；不要同时设置初始化权重路径：
-
-```bash
-cd /workspace/mnt/lingao/model_code/ftp1-policy
-
-env -u PYTORCH_WEIGHT_PATH \
-RESUME=true EXP_NAME=daimon_tactile_rtc_late_touch_v17 \
-bash scripts_exp_lerobot/daimon/train_daimon_tactile_rtc.sh
-```
-
-v16的训练语义是全程使用触觉，v17更换了注意力时段，不能把v16优化器状态直接当作v17续训。
-模型参数形状及动作布局不变，可以像第一条命令那样复用v16权重。检查点缺少
-`tactile_rtc_late_fusion` 字段时按旧语义读取；新训练入口明确启用该字段并保存进模型配置。
-
-## 配置和效率
-
-- 单机 8 卡，全局 batch size 为 192，每卡 24 个样本。
-- batch 内跨 episode 随机混采，每个样本独立采样 index；允许偶然来自同一 episode。
-- 每 500 步打印日志，每 50000 步验证，训练结束额外验证一次。
-- 数据目录：`/workspace/mnt/lingao/sl_tactile/test_chip`，触觉使用 `defm_change.mp4`。
-- 触觉历史 6 帧，动作 chunk 长度 30，RTC 延迟 3 步。
-- 连续 state/action 使用均值和标准差归一化；接触标签不归一化。
-- 复用现有 v16 归一化，无需重新计算。
-- 视频默认 `DAIMON_VIDEO_BACKEND=opencv`：每个样本仅随机读取两张RGB及左右各6张触觉，
-  保留原来的帧索引、重复帧补齐、缩放和RGB转换。episode缓存只保存元数据。
-- 检查点目录：`/workspace/mnt/lingao/code/checkpoints/ftp/ftp1/daimon_tactile_rtc_late_touch_v17`。
-- attention默认SDPA；梯度检查点默认开启。可通过 `GRADIENT_CHECKPOINTING_ENABLE=false`
-  关闭重算，按实际显存余量选择；代码会遵守该配置。
-- 不增加独立噪声修复网络、缓存配对采集或teacher前向。这里保持普通flow-matching训练路径，
-  不声称解决了两段概率路径的全部分布匹配问题；精度与GPU吞吐需实际训练和回放验证。
-
-双节点入口 `train_daimon_ftp1_mix_2node_16gpu.sh` 同样默认开启分段触觉，实验名为
-`daimon_tactile_rtc_late_touch_v17_2node`。两节点必须使用一致的新代码及配置。
-
-启动脚本会自动激活 `/workspace/mnt/lingao/conda/envs/ftp_policy` 环境。
-
-## 数据加载提速与重启命令
-
-2026-11-16的日志中，step 1～500平均每步等待数据13.77秒、计算4.10秒，约77%的时间在等数据。
-原来的 `episode_cache` 在随机混采2961个训练episode时，缓存未命中会完整解码四路视频，
-每个worker只缓存4个episode，容易反复解码。现默认按帧读取，并把视频解码及worker的
-OpenCV线程数限制为1，避免8卡×8个worker各自创建线程池。
-
-在本机3个真实episode上，包含CSV读取和样本组装的单样本平均耗时由3.18秒降到0.088秒；
-两路RGB、触觉、state/action、RTC前缀及loss权重逐值一致，50项数据及采样测试通过。
-该结果是CPU样本读取对照，未测8卡完整训练吞吐；重启后查看step 0之后的 `data_s/compute_s`。
-保持 `NUM_WORKERS=8` 和跨episode随机混采，无需增大视频缓存、改batch或重算归一化。
-
-修改代码不会自动更新已经启动的worker，需要重新启动训练进程。若已有完整v17检查点：
-
-```bash
-cd /workspace/mnt/lingao/model_code/ftp1-policy
-
-env -u PYTORCH_WEIGHT_PATH \
-RESUME=true EXP_NAME=daimon_tactile_rtc_late_touch_v17 \
-DAIMON_VIDEO_BACKEND=opencv NUM_WORKERS=8 \
-LOG_INTERVAL=50 SAVE_INTERVAL=1000 \
-bash scripts_exp_lerobot/daimon/train_daimon_tactile_rtc.sh
-```
-
-没有完整检查点时，不能使用 `RESUME=true`，也不能恢复尚未保存的训练步数。
-下面使用新实验名、沿用旧作业启动命令中的默认初始化权重，从头建立训练状态：
-
-```bash
-cd /workspace/mnt/lingao/model_code/ftp1-policy
-
-env -u PYTORCH_WEIGHT_PATH \
-RESUME=false EXP_NAME=daimon_tactile_rtc_late_touch_v17_io \
-DAIMON_VIDEO_BACKEND=opencv NUM_WORKERS=8 \
-LOG_INTERVAL=50 SAVE_INTERVAL=1000 \
-bash scripts_exp_lerobot/daimon/train_daimon_tactile_rtc.sh
-```
-
-需要其他初始化模型时，设置 `PYTORCH_WEIGHT_PATH`，如前文的v16第100000步权重。
-这里临时每50步打印、每1000步保存，便于观察提速效果并尽早生成检查点；训练入口原默认
-保存间隔20000步，在原17.87秒/步的速度下首个检查点需要约99小时。
-可在上述命令中加 `DRY_RUN=true` 先检查参数。显式设置
-`DAIMON_VIDEO_BACKEND=episode_cache` 可回到整段解码方式。
+训练仍是单次forward、一次flow time采样和原来的后缀loss。全局 `t>0.4` 的样本不使用触觉，
+`t<=0.4` 的样本使用触觉；RTC前缀token的 `t=0` 不会提前开启触觉。混合batch只为后半段
+样本执行触觉编码器与触觉专家的投影／MLP，视觉和动作分支各执行一次。
 
 ## v17 异步执行与独立夹爪修复
 
@@ -283,3 +173,108 @@ python -m pytest --strict-markers -m "not manual"
 固定相同输入和随机种子，冷启动及 RTC 返回的动作、绝对关节与夹爪目标、接触概率及状态逐元素相等。
 开启修复时，使用 `episode_20260917_092824` 的真实观测和仅用于测试的零输出头，经执行入口完成 30 个离线下发步及两次异步交接。
 真实机械限速、反馈延迟、控制周期和训练后修复效果仍需在现场验证。
+
+<details>
+<summary>历史训练命令与性能记录（v16 和早期 v17）</summary>
+
+## 历史实验：用现有v16权重开启新实验
+
+以下使用已有的v16第100000步模型权重初始化，重新建立v17训练状态：
+
+```bash
+cd /workspace/mnt/lingao/model_code/ftp1-policy
+
+RESUME=false \
+EXP_NAME=daimon_tactile_rtc_late_touch_v17 \
+PYTORCH_WEIGHT_PATH=/workspace/mnt/lingao/code/checkpoints/ftp/ftp1/daimon_tactile_rtc_contact_v16/100000 \
+LOG_INTERVAL=500 \
+VAL_INTERVAL=50000 \
+USE_EPISODE_BATCH_SAMPLER=false \
+bash scripts_exp_lerobot/daimon/train_daimon_tactile_rtc.sh
+```
+
+首次启动前可在同一条命令中增加 `DRY_RUN=true`，只打印命令、不启动训练。
+不设置 `PYTORCH_WEIGHT_PATH` 时，脚本沿用原先的默认初始化权重路径。
+
+## 继续v17实验
+
+待v17生成完整检查点后，用相同配置续训；不要同时设置初始化权重路径：
+
+```bash
+cd /workspace/mnt/lingao/model_code/ftp1-policy
+
+env -u PYTORCH_WEIGHT_PATH \
+RESUME=true EXP_NAME=daimon_tactile_rtc_late_touch_v17 \
+bash scripts_exp_lerobot/daimon/train_daimon_tactile_rtc.sh
+```
+
+v16的训练语义是全程使用触觉，v17更换了注意力时段，不能把v16优化器状态直接当作v17续训。
+模型参数形状及动作布局不变，可以像第一条命令那样复用v16权重。检查点缺少
+`tactile_rtc_late_fusion` 字段时按旧语义读取；新训练入口明确启用该字段并保存进模型配置。
+
+## 配置和效率
+
+- 单机 8 卡，全局 batch size 为 192，每卡 24 个样本。
+- batch 内跨 episode 随机混采，每个样本独立采样 index；允许偶然来自同一 episode。
+- 每 500 步打印日志，每 50000 步验证，训练结束额外验证一次。
+- 数据目录：`/workspace/mnt/lingao/sl_tactile/test_chip`，触觉使用 `defm_change.mp4`。
+- 触觉历史 6 帧，动作 chunk 长度 30，RTC 延迟 3 步。
+- 连续 state/action 使用均值和标准差归一化；接触标签不归一化。
+- 复用现有 v16 归一化，无需重新计算。
+- 视频默认 `DAIMON_VIDEO_BACKEND=opencv`：每个样本仅随机读取两张RGB及左右各6张触觉，
+  保留原来的帧索引、重复帧补齐、缩放和RGB转换。episode缓存只保存元数据。
+- 检查点目录：`/workspace/mnt/lingao/code/checkpoints/ftp/ftp1/daimon_tactile_rtc_late_touch_v17`。
+- attention默认SDPA；梯度检查点默认开启。可通过 `GRADIENT_CHECKPOINTING_ENABLE=false`
+  关闭重算，按实际显存余量选择；代码会遵守该配置。
+- 不增加独立噪声修复网络、缓存配对采集或teacher前向。这里保持普通flow-matching训练路径，
+  不声称解决了两段概率路径的全部分布匹配问题；精度与GPU吞吐需实际训练和回放验证。
+
+双节点入口 `train_daimon_ftp1_mix_2node_16gpu.sh` 同样默认开启分段触觉，实验名为
+`daimon_tactile_rtc_late_touch_v17_2node`。两节点必须使用一致的新代码及配置。
+
+启动脚本会自动激活 `/workspace/mnt/lingao/conda/envs/ftp_policy` 环境。
+
+## 数据加载提速与重启命令
+
+2026-11-16的日志中，step 1～500平均每步等待数据13.77秒、计算4.10秒，约77%的时间在等数据。
+原来的 `episode_cache` 在随机混采2961个训练episode时，缓存未命中会完整解码四路视频，
+每个worker只缓存4个episode，容易反复解码。现默认按帧读取，并把视频解码及worker的
+OpenCV线程数限制为1，避免8卡×8个worker各自创建线程池。
+
+在本机3个真实episode上，包含CSV读取和样本组装的单样本平均耗时由3.18秒降到0.088秒；
+两路RGB、触觉、state/action、RTC前缀及loss权重逐值一致，50项数据及采样测试通过。
+该结果是CPU样本读取对照，未测8卡完整训练吞吐；重启后查看step 0之后的 `data_s/compute_s`。
+保持 `NUM_WORKERS=8` 和跨episode随机混采，无需增大视频缓存、改batch或重算归一化。
+
+修改代码不会自动更新已经启动的worker，需要重新启动训练进程。若已有完整v17检查点：
+
+```bash
+cd /workspace/mnt/lingao/model_code/ftp1-policy
+
+env -u PYTORCH_WEIGHT_PATH \
+RESUME=true EXP_NAME=daimon_tactile_rtc_late_touch_v17 \
+DAIMON_VIDEO_BACKEND=opencv NUM_WORKERS=8 \
+LOG_INTERVAL=50 SAVE_INTERVAL=1000 \
+bash scripts_exp_lerobot/daimon/train_daimon_tactile_rtc.sh
+```
+
+没有完整检查点时，不能使用 `RESUME=true`，也不能恢复尚未保存的训练步数。
+下面使用新实验名、沿用旧作业启动命令中的默认初始化权重，从头建立训练状态：
+
+```bash
+cd /workspace/mnt/lingao/model_code/ftp1-policy
+
+env -u PYTORCH_WEIGHT_PATH \
+RESUME=false EXP_NAME=daimon_tactile_rtc_late_touch_v17_io \
+DAIMON_VIDEO_BACKEND=opencv NUM_WORKERS=8 \
+LOG_INTERVAL=50 SAVE_INTERVAL=1000 \
+bash scripts_exp_lerobot/daimon/train_daimon_tactile_rtc.sh
+```
+
+需要其他初始化模型时，设置 `PYTORCH_WEIGHT_PATH`，如前文的v16第100000步权重。
+这里临时每50步打印、每1000步保存，便于观察提速效果并尽早生成检查点；训练入口原默认
+保存间隔20000步，在原17.87秒/步的速度下首个检查点需要约99小时。
+可在上述命令中加 `DRY_RUN=true` 先检查参数。显式设置
+`DAIMON_VIDEO_BACKEND=episode_cache` 可回到整段解码方式。
+
+</details>

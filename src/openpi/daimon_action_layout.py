@@ -34,6 +34,19 @@ DAIMON_RTC_FROZEN_FUTURE_STEPS = 3
 # Bump this whenever the raw fields, FTP1 slots, or relative-reference semantics change.
 DAIMON_ACTION_LAYOUT_VERSION = "left_arm_v14_indexed_relative_dit_state_rtc3_clean_prefix_max25"
 
+# Tactile RTC uses one fixed chunk-start reference and predicts contact alongside
+# robot commands. Keep the legacy layout available for reading older checkpoints.
+DAIMON_TACTILE_RTC_LAYOUT_VERSION = "left_arm_v16_chunk_start_relative_tactile_rtc_contact2_row_aligned"
+DAIMON_CONTACT_COLUMNS = ("left_contact", "right_contact")
+DAIMON_TACTILE_RTC_ACTION_COLUMNS = DAIMON_ACTION_COLUMNS + DAIMON_CONTACT_COLUMNS
+
+
+def get_daimon_contact_layout_indices(action_dim: int) -> tuple[int, int]:
+    """The final two reserved action slots hold left/right binary contact."""
+    if action_dim < 2:
+        raise ValueError("Contact supervision requires two reserved action slots")
+    return action_dim - 2, action_dim - 1
+
 
 def get_daimon_prediction_start(action_index: int) -> int:
     """Return the first action step that an indexed request may replace."""

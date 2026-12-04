@@ -31,7 +31,7 @@ for _path in (
     if _path_str not in sys.path:
         sys.path.insert(0, _path_str)
 
-from openpi.dataset_lerobot_daimon import DaimonLeRobotDataset  # noqa: E402
+from openpi.dataset_daimon_tactile_rtc import DaimonTactileRTCDataset  # noqa: E402
 from openpi.models_pytorch.ftp1_blocks import FTP1HptTactileEncoder  # noqa: E402
 from openpi.models_pytorch.ftp1_blocks import SharedImageChunkEncoder  # noqa: E402
 from openpi.models_pytorch.ftp1_model_config import FTP1TactileTokenizerConfig  # noqa: E402
@@ -178,7 +178,7 @@ def _dataset_config(args: argparse.Namespace) -> SimpleNamespace:
         data_dirs=[],
         image_size=args.image_size,
         tactile_history_frames=args.history,
-        tactile_modality="defm",
+        tactile_modality="defm_change",
         tactile_sensor_name="daimon",
         prompt="",
         single_arm_action_rep_dim=48,
@@ -227,11 +227,11 @@ def _as_model_tactile(value: np.ndarray, device: torch.device) -> torch.Tensor:
 def _run_dataset(args: argparse.Namespace, device: torch.device) -> None:
     if args.history != 6:
         raise ValueError(f"Daimon MEM requires --history=6, got {args.history}")
-    dataset = DaimonLeRobotDataset(_dataset_config(args), action_horizon=30, split="train")
+    dataset = DaimonTactileRTCDataset(_dataset_config(args), action_horizon=30, split="train")
     dataset.set_skip_normalization(True)
     if not 0 <= args.sample_index < len(dataset):
         raise IndexError(f"sample_index must be in [0, {len(dataset)}), got {args.sample_index}")
-    sample = dataset.get_indexed_sample(args.sample_index, args.action_index)
+    sample = dataset.get_rtc_sample(args.sample_index, update_step=args.index)
 
     tactiles = {key: _as_model_tactile(value, device) for key, value in sample["tactile"].items()}
     areas = {
@@ -263,12 +263,12 @@ def _run_dataset(args: argparse.Namespace, device: torch.device) -> None:
 
         episode_idx, frame_idx = dataset._global_to_episode_frame(args.sample_index)
         indexed_frame_idx = min(
-            frame_idx + args.action_index,
+            frame_idx + args.index,
             dataset.episode_infos[episode_idx].length_30hz - 1,
         )
         print(
             f"sample={args.sample_index}, episode={episode_idx}, base_frame={frame_idx}, "
-            f"action_index={args.action_index}, indexed_frame={indexed_frame_idx}"
+            f"index={args.index}, indexed_frame={indexed_frame_idx}"
         )
         if args.pdb:
             breakpoint()  # noqa: T100
@@ -307,11 +307,11 @@ def _parse_args() -> argparse.Namespace:
     synthetic.add_argument("--num-heads", type=int, default=4)
 
     dataset = parser.add_argument_group("dataset mode")
-    dataset.add_argument("--data-dir", default="/home/iflytek/work/tactile_lerobot/lerobot_dataset")
+    dataset.add_argument("--data-dir", default="/workspace/mnt/lingao/data/sl_tactile/sl_tactile/test_chip")
     dataset.add_argument("--assets-base-dir", default="/home/iflytek/work/tactile_lerobot/assets")
     dataset.add_argument("--repo-id", default="daimon")
     dataset.add_argument("--sample-index", type=int, default=0)
-    dataset.add_argument("--action-index", type=int, default=0)
+    dataset.add_argument("--index", type=int, default=0)
     dataset.add_argument("--image-size", type=int, default=224)
     dataset.add_argument("--video-backend", choices=("episode_cache", "lerobot"), default="lerobot")
     dataset.add_argument("--lerobot-video-backend", default="pyav")

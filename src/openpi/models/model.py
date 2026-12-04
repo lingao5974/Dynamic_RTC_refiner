@@ -96,11 +96,6 @@ class Observation(Generic[ArrayT]):
     state: at.Float[ArrayT, "*b s"] | at.Float[ArrayT, "*b Ts s"]
     # State masks, with one bool per state timestep/token.
     state_masks: at.Bool[ArrayT, "*b"] | at.Bool[ArrayT, "*b Ts"] | None = None
-    # State captured at the start of the current action chunk. Indexed FTP1
-    # encodes this separately from the refreshed current state.
-    chunk_start_state: at.Float[ArrayT, "*b s"] | at.Float[ArrayT, "*b Ts s"] | None = None
-    # Chunk-start state masks, with one bool per state timestep/token.
-    chunk_start_state_masks: at.Bool[ArrayT, "*b"] | at.Bool[ArrayT, "*b Ts"] | None = None
     # Image function areas.
     image_function_areas: dict[str, at.Int[ArrayT, "*b"]] | None = None
 
@@ -118,6 +113,10 @@ class Observation(Generic[ArrayT]):
 
     # Tactile data.
     tactiles: dict | None = None
+    # Optional chunk-start tactile history for cached rollout evaluation.
+    initial_tactiles: dict | None = None
+    # Known action prefix, independent of categorical action-index conditioning.
+    rtc_prefix_mask: at.Bool[ArrayT, "*b Ta"] | None = None
     # Tactile function areas.
     tactile_function_areas: dict[str, at.Int[ArrayT, "*b n"]] | None = None
     # Tactile sensors.
@@ -131,10 +130,12 @@ class Observation(Generic[ArrayT]):
     action_masks: at.Float[ArrayT, "*b Ta d"] | None = None
     # Optional per-element action loss multipliers. These do not change action validity.
     action_loss_weights: at.Float[ArrayT, "*b Ta d"] | None = None
-    # Current execution position inside the fixed action chunk. This is a
-    # categorical condition; dataset loss weights decide which targets train.
-    action_index: at.Int[ArrayT, "*b"] | None = None
-
+    # Sampled tactile position used to construct the RTC committed prefix.
+    # This is RTC control metadata, not a learned categorical feature.
+    index: at.Int[ArrayT, "*b"] | None = None
+    # Training targets. Only the committed prefix enters RTC as clean actions;
+    # the postfix is noised by flow matching and supplies the supervised target.
+    actions: at.Float[ArrayT, "*b Ta d"] | None = None
     @classmethod
     def from_dict(cls, data: at.PyTree[ArrayT]) -> "Observation[ArrayT]":
         """This method defines the mapping between unstructured data (i.e., nested dict) to the structured Observation format."""
@@ -152,20 +153,21 @@ class Observation(Generic[ArrayT]):
             image_masks=data["image_mask"],
             state=data["state"],
             state_masks=data.get("state_mask"),
-            chunk_start_state=data.get("chunk_start_state"),
-            chunk_start_state_masks=data.get("chunk_start_state_mask"),
             tokenized_prompt=data.get("tokenized_prompt"),
             tokenized_prompt_mask=data.get("tokenized_prompt_mask"),
             token_ar_mask=data.get("token_ar_mask", None),
             token_loss_mask=data.get("token_loss_mask", None),
             tactiles=data.get("tactile", None),
+            initial_tactiles=data.get("initial_tactile", None),
+            rtc_prefix_mask=data.get("rtc_prefix_mask", None),
             tactile_function_areas=data.get("tactile_function_area", None),
             tactile_sensors=data.get("tactile_sensor", None),
             image_function_areas=data.get("image_function_area", None),
             domain_names=data.get("domain_name", None),
             action_masks=data.get("action_mask", None),
             action_loss_weights=data.get("action_loss_weight", None),
-            action_index=data.get("action_index", None),
+            index=data.get("index"),
+            actions=data.get("actions", data.get("action")) if "index" in data else None,
             data_idx=data.get("data_idx", None),
         )
 
@@ -179,14 +181,10 @@ class Observation(Generic[ArrayT]):
             result["state_mask"] = result.pop("state_masks")
         else:
             result.pop("state_masks", None)
-        if result["chunk_start_state_masks"] is not None:
-            result["chunk_start_state_mask"] = result.pop("chunk_start_state_masks")
-        else:
-            result.pop("chunk_start_state_masks")
-        if result["chunk_start_state"] is None:
-            result.pop("chunk_start_state")
         if "tactiles" in result and result["tactiles"] is not None:
             result["tactile"] = result.pop("tactiles")
+        if result.get("initial_tactiles") is not None:
+            result["initial_tactile"] = result.pop("initial_tactiles")
         if "tactile_function_areas" in result and result["tactile_function_areas"] is not None:
             result["tactile_function_area"] = result.pop("tactile_function_areas")
         if "tactile_sensors" in result and result["tactile_sensors"] is not None:
@@ -199,8 +197,6 @@ class Observation(Generic[ArrayT]):
             result["action_mask"] = result.pop("action_masks")
         if "action_loss_weights" in result and result["action_loss_weights"] is not None:
             result["action_loss_weight"] = result.pop("action_loss_weights")
-        if "action_index" in result and result["action_index"] is None:
-            result.pop("action_index")
         if "data_idx" in result and result["data_idx"] is not None:
             result["data_idx"] = result.pop("data_idx")
         return result

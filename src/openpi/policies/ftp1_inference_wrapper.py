@@ -261,7 +261,6 @@ from typing import Any
 import numpy as np
 import torch
 
-from openpi.daimon_action_layout import DAIMON_RTC_FROZEN_FUTURE_STEPS
 
 # Add project root to path for imports
 _project_root = pathlib.Path(__file__).parent.parent.parent.parent
@@ -376,6 +375,8 @@ class FTP1InferenceWrapper:
         self.shared_norm_stats = None
         self.tactile_key_type_map: dict[str, str] = {}
         self.tactile_key_shape_map: dict[str, tuple[int, ...]] = {}
+        self.tactile_key_function_area_map: dict[str, tuple[int, ...]] = {}
+        self.tactile_key_sensor_map: dict[str, str] = {}
 
         # Initialize
         self._load_model()
@@ -384,7 +385,7 @@ class FTP1InferenceWrapper:
             self._load_norm_stats()
         self._load_tokenizer()
 
-        logger.info(f"FTP1InferenceWrapper initialized successfully")
+        logger.info("FTP1InferenceWrapper initialized successfully")
         logger.info(f"  Checkpoint: {self.ckpt_dir}")
         logger.info(f"  Domain: {self.domain_name}")
         logger.info(f"  Device: {self.device}")
@@ -449,6 +450,16 @@ class FTP1InferenceWrapper:
             tactile_key: tuple(int(dim) for dim in tactile_entry["shape"])
             for tactile_key, tactile_entry in domain_config.items()
             if isinstance(tactile_entry, dict) and isinstance(tactile_entry.get("shape"), list)
+        }
+        self.tactile_key_function_area_map = {
+            key: tuple(int(area) for area in entry["function_areas"])
+            for key, entry in domain_config.items()
+            if isinstance(entry, dict) and isinstance(entry.get("function_areas"), list)
+        }
+        self.tactile_key_sensor_map = {
+            key: str(entry["sensor"])
+            for key, entry in domain_config.items()
+            if isinstance(entry, dict) and entry.get("sensor")
         }
 
     def _resolve_runtime_tactile_types(self, tactile_keys: list[str]) -> dict[str, str] | None:
@@ -836,8 +847,6 @@ class FTP1InferenceWrapper:
         tactile_function_areas: dict[str, list[int]] | None = None,
         tactile_sensors: dict[str, str] | None = None,
         action_mask: np.ndarray | None = None,
-        action_index: int = 0,
-        chunk_start_state: np.ndarray | None = None,
     ) -> Observation:
         """Build an Observation object for model inference.
 
@@ -845,15 +854,11 @@ class FTP1InferenceWrapper:
             images: Dictionary of image arrays {key: (H, W, 3)}, raw (uint8) or normalized.
             state: State array of shape ``(T, model_config.action_dim)``.
             prompt: Language instruction string.
-            chunk_start_state: State captured at ``action_index=0``. Indexed
-                FTP1 uses it as a separate DiT/action-expert state token.
             tactiles: Optional dictionary of tactile arrays.
             tactile_function_areas: Optional dictionary mapping tactile keys to function area indices.
             tactile_sensors: Optional dictionary mapping tactile keys to sensor names.
             action_mask: Optional action validity mask with shape ``(B, T, D)``
                 matching ``(batch_size, action_horizon, action_dim)``.
-            action_index: Current position in the fixed action chunk, in
-                ``[0, action_horizon)``. This is a model feature, not a mask.
 
         Returns:
             Observation object ready for model inference.
@@ -865,8 +870,6 @@ class FTP1InferenceWrapper:
             tactile_function_areas = None
             tactile_sensors = None
 
-        if bool(getattr(self.model.config, "use_action_index_condition", False)) and chunk_start_state is None:
-            raise ValueError("chunk_start_state is required when use_action_index_condition=True")
 
         if self.skip_normalization:
             # Skip normalization - use inputs directly
@@ -880,9 +883,6 @@ class FTP1InferenceWrapper:
                     img = img.astype(np.float32)
                 images_norm[key] = img
             state_norm = np.asarray(state, dtype=np.float32).copy()
-            chunk_start_state_norm = (
-                np.asarray(chunk_start_state, dtype=np.float32).copy() if chunk_start_state is not None else None
-            )
             tactiles_norm = {k: v.copy() for k, v in tactiles.items()} if tactiles is not None else None
         else:
             # Normalize images
@@ -894,9 +894,6 @@ class FTP1InferenceWrapper:
                 tactiles,
                 tactile_function_areas=tactile_function_areas,
                 tactile_sensors=tactile_sensors,
-            )
-            chunk_start_state_norm = (
-                self.normalize_inputs(chunk_start_state)[0] if chunk_start_state is not None else None
             )
         tokens, mask = self._tokenize_prompt(prompt)
 
@@ -916,26 +913,6 @@ class FTP1InferenceWrapper:
         if state_norm.ndim == 2:
             state_norm = state_norm[np.newaxis, ...]  # Add batch dim
         state_tensor = torch.from_numpy(state_norm).to(dtype=torch.float32, device=self.device)
-
-        chunk_start_state_tensor = None
-        chunk_start_state_mask_tensor = None
-        if chunk_start_state_norm is not None:
-            if chunk_start_state_norm.ndim == 2:
-                chunk_start_state_norm = chunk_start_state_norm[np.newaxis, ...]
-            if chunk_start_state_norm.shape != state_norm.shape:
-                raise ValueError(
-                    "chunk_start_state shape must match state shape: "
-                    f"got {chunk_start_state_norm.shape}, expected {state_norm.shape}"
-                )
-            chunk_start_state_tensor = torch.from_numpy(chunk_start_state_norm).to(
-                dtype=torch.float32,
-                device=self.device,
-            )
-            chunk_start_state_mask_tensor = torch.ones(
-                chunk_start_state_tensor.shape[:-1],
-                dtype=torch.bool,
-                device=self.device,
-            )
 
         # Prepare tokens with batch dimension
         tokens_tensor = torch.from_numpy(tokens[np.newaxis, ...]).to(dtype=torch.long, device=self.device)
@@ -994,29 +971,11 @@ class FTP1InferenceWrapper:
                 )
             action_masks_tensor = torch.from_numpy(action_mask_arr).to(dtype=torch.float32, device=self.device)
 
-        if isinstance(action_index, (bool, np.bool_)) or not isinstance(action_index, (int, np.integer)):
-            raise TypeError(f"action_index must be an integer, got {type(action_index).__name__}")
-        action_index = int(action_index)
-        if not 0 <= action_index < self.model.config.action_horizon:
-            raise ValueError(f"action_index must be in [0, {self.model.config.action_horizon}), got {action_index}")
-        if bool(getattr(self.model.config, "use_action_index_condition", False)):
-            if action_masks_tensor is None:
-                action_masks_tensor = torch.ones(
-                    batch_size,
-                    self.model.config.action_horizon,
-                    self.model.action_dim,
-                    dtype=torch.float32,
-                    device=self.device,
-                )
-        action_index_tensor = torch.tensor([action_index], dtype=torch.long, device=self.device)
-
         # Create Observation object
         observation = Observation(
             images=images_batch,
             image_masks=image_masks_batch,
             state=state_tensor,
-            chunk_start_state=chunk_start_state_tensor,
-            chunk_start_state_masks=chunk_start_state_mask_tensor,
             tokenized_prompt=tokens_tensor,
             tokenized_prompt_mask=mask_tensor,
             token_ar_mask=None,
@@ -1027,10 +986,155 @@ class FTP1InferenceWrapper:
             image_function_areas=None,
             domain_names=[self.domain_name],
             action_masks=action_masks_tensor,
-            action_index=action_index_tensor,
         )
 
         return observation
+
+    def _resolve_tactile_rtc_metadata(self, tactile_keys, *, flow_cache, function_areas, sensors):
+        """Resolve static sensor metadata once and reject changes within a plan."""
+        if flow_cache is None:
+            expected_areas = getattr(self, "tactile_key_function_area_map", {})
+            expected_sensors = getattr(self, "tactile_key_sensor_map", {})
+        else:
+            cached = flow_cache.observation
+            if cached.tactile_function_areas is None or cached.tactile_sensors is None:
+                raise ValueError("The flow cache is missing its static tactile metadata")
+            expected_areas = {
+                key: tuple(value.detach().cpu().numpy().reshape(-1).tolist())
+                for key, value in cached.tactile_function_areas.items()
+            }
+            expected_sensors = {key: values[0] for key, values in cached.tactile_sensors.items()}
+        keys = set(tactile_keys)
+        for name, supplied in (("tactile_function_areas", function_areas), ("tactile_sensors", sensors)):
+            if supplied is not None and (not isinstance(supplied, dict) or set(supplied) != keys):
+                raise ValueError(f"{name} must cover exactly the configured tactile sensor keys")
+        resolved_areas, resolved_sensors = {}, {}
+        for key in tactile_keys:
+            area_values = function_areas[key] if function_areas is not None else expected_areas.get(key)
+            sensor = sensors[key] if sensors is not None else expected_sensors.get(key)
+            if area_values is None or sensor is None:
+                raise ValueError(f"Tactile metadata for {key!r} must be supplied or stored in the checkpoint config")
+            areas = np.asarray(area_values)
+            count = self.tactile_key_shape_map[key][1]
+            if areas.shape not in {(count,), (1, count)} or not np.issubdtype(areas.dtype, np.integer):
+                raise ValueError(f"tactile_function_areas[{key!r}] must contain {count} integer area IDs")
+            areas = tuple(int(area) for area in areas.reshape(-1))
+            if key in expected_areas and areas != tuple(expected_areas[key]):
+                raise ValueError(f"tactile_function_areas[{key!r}] does not match the checkpoint or cached plan")
+            if not isinstance(sensor, str) or (key in expected_sensors and sensor != expected_sensors[key]):
+                raise ValueError(f"tactile_sensors[{key!r}] does not match the checkpoint or cached plan")
+            resolved_areas[key] = list(areas)
+            resolved_sensors[key] = sensor
+        return resolved_areas, resolved_sensors
+
+    @torch.no_grad()
+    def infer_tactile_rtc(
+        self,
+        *,
+        tactiles,
+        flow_cache=None,
+        rtc_prefix_actions=None,
+        rtc_prefix_mask=None,
+        images=None,
+        state=None,
+        prompt=None,
+        tactile_function_areas=None,
+        tactile_sensors=None,
+        action_mask=None,
+    ):
+        """Start a plan, or update it with tactile only and an explicit RTC prefix.
+
+        Updates retain the original normalized state, visual context and relative
+        action reference. They never tokenize the prompt or rebuild RGB inputs.
+        """
+        from dataclasses import replace
+
+        if not getattr(self.model.config, "tactile_rtc", False):
+            raise ValueError("This checkpoint was not trained with tactile_rtc")
+        if not tactiles:
+            raise ValueError("Six-frame left and right tactile histories are required")
+        if set(tactiles) != set(self.tactile_key_shape_map):
+            raise ValueError("Provide all configured tactile sensor histories")
+        for key, values in tactiles.items():
+            shape = np.asarray(values).shape
+            expected = self.tactile_key_shape_map.get(key)
+            if expected is None or tuple(shape) != tuple(expected) or shape[0] != 6:
+                raise ValueError(f"tactile[{key!r}] must have the configured six-frame shape {expected}, got {shape}")
+        tactile_function_areas, tactile_sensors = self._resolve_tactile_rtc_metadata(
+            tactiles, flow_cache=flow_cache, function_areas=tactile_function_areas, sensors=tactile_sensors,
+        )
+        if flow_cache is None:
+            if images is None or state is None or prompt is None:
+                raise ValueError("A new chunk requires images, prompt, and initial joint/gripper state")
+            if rtc_prefix_actions is not None or rtc_prefix_mask is not None:
+                raise ValueError("A new chunk has no RTC prefix")
+            observation = self.build_observation(
+                images=images,
+                state=state,
+                prompt=prompt,
+                tactiles=tactiles,
+                tactile_function_areas=tactile_function_areas,
+                tactile_sensors=tactile_sensors,
+                action_mask=action_mask,
+            )
+        else:
+            if any(value is not None for value in (images, state, prompt, action_mask)):
+                raise ValueError("Tactile updates reuse cached images, prompt, state, and action layout")
+            if set(tactiles) != set(flow_cache.observation.tactiles):
+                raise ValueError("Tactile sensor keys cannot change within a chunk")
+            if rtc_prefix_actions is None or rtc_prefix_mask is None:
+                raise ValueError("Tactile updates require the committed RTC actions and prefix mask")
+            prefix_values = np.asarray(rtc_prefix_actions, np.float32)
+            mask_values = np.asarray(rtc_prefix_mask)
+            horizon, dim = self.get_action_horizon(), self.get_action_dim()
+            if prefix_values.shape != (horizon, dim) or not np.isfinite(prefix_values).all():
+                raise ValueError(f"rtc_prefix_actions must be finite actions with shape ({horizon}, {dim})")
+            if mask_values.shape != (horizon,) or mask_values.dtype != np.bool_:
+                raise ValueError(f"rtc_prefix_mask must be a boolean vector of length {horizon}")
+            frozen_until = int(mask_values.sum())
+            if not frozen_until or not np.array_equal(mask_values, np.arange(horizon) < frozen_until):
+                raise ValueError("RTC mask must be a nonempty contiguous prefix")
+            if self.skip_normalization:
+                normalized = {key: np.asarray(value, np.float32).copy() for key, value in tactiles.items()}
+            else:
+                _, normalized = self.normalize_inputs(
+                    np.zeros((1, self.get_state_dim()), np.float32),
+                    tactiles,
+                    tactile_function_areas,
+                    tactile_sensors,
+                )
+            observation = replace(
+                flow_cache.observation,
+                tactiles={
+                    key: torch.as_tensor(value[None], device=self.device, dtype=torch.float32)
+                    for key, value in normalized.items()
+                },
+            )
+        prefix = None
+        prefix_mask = None
+        if rtc_prefix_actions is not None:
+            values = prefix_values
+            if not self.skip_normalization:
+                values = self.normalize_action_for_rtc(values)
+            prefix = torch.as_tensor(values[None], device=self.device, dtype=torch.float32)
+            prefix_mask = torch.as_tensor(mask_values[None], device=self.device, dtype=torch.bool)
+        result = self.model.sample_actions(
+            self.device,
+            observation,
+            num_steps=self.num_inference_steps,
+            flow_cache=flow_cache,
+            return_flow_cache=flow_cache is None,
+            rtc_prefix_actions=prefix,
+            rtc_prefix_mask=prefix_mask,
+        )
+        if flow_cache is None:
+            action, flow_cache = result
+        else:
+            action = result
+        values = action[0].float().cpu().numpy()
+        if not self.skip_normalization:
+            values = self.denormalize_action(values)
+        return values, flow_cache
 
     @torch.no_grad()
     def infer(
@@ -1042,10 +1146,6 @@ class FTP1InferenceWrapper:
         tactile_function_areas: dict[str, list[int]] | None = None,
         tactile_sensors: dict[str, str] | None = None,
         action_mask: np.ndarray | None = None,
-        action_index: int = 0,
-        chunk_start_state: np.ndarray | None = None,
-        rtc_prefix_actions: np.ndarray | None = None,
-        rtc_frozen_future_steps: int = DAIMON_RTC_FROZEN_FUTURE_STEPS,
         vlm_cache: Any | None = None,
         return_vlm_cache: bool = False,
     ) -> np.ndarray | tuple[np.ndarray, Any]:
@@ -1070,53 +1170,6 @@ class FTP1InferenceWrapper:
                 - Shape: (T, get_state_dim()), typically T=1.
                 - dtype: float32, RAW SCALE (will be normalized internally)
                 - Example: joint positions, end-effector poses
-
-            chunk_start_state: np.ndarray | None
-                State captured at the start of the active 30-frame chunk. It is
-                normalized like ``state`` and encoded only on the DiT side.
-
-            rtc_prefix_actions: np.ndarray | None
-                Previous action chunk re-anchored to the current relative-state
-                reference. When present, RTC keeps the committed prefix exact.
-
-            rtc_frozen_future_steps: int
-                Number of actions starting at ``action_index`` that RTC keeps
-                unchanged while the new chunk is generated.
-
-            prompt: str
-                Natural language task instruction.
-                - Example: "pick up the red cube and place it on the table"
-
-            tactiles: dict[str, np.ndarray] | None
-                Tactile sensor readings (optional, only if model uses tactile).
-                - Keys: Tactile sensor names (e.g., "right_tactile_gripper")
-                - Values: Tactile arrays, shape depends on sensor type:
-                    - Image type (FreeTacMan, GelSight): (T, num_areas, H, W, 3)
-                    - Matrix type (3DViTac): (T, num_areas, rows, cols)
-                    - Binary type: (T, num_areas, num_sensors)
-                - dtype: float32, RAW SCALE
-
-            tactile_function_areas: dict[str, list[int]] | None
-                Maps tactile keys to function area indices.
-                - Function areas identify which physical contact region each tactile
-                  reading corresponds to (e.g., fingertip=0, finger_pad=1).
-                - The list length should match num_areas in the tactile array.
-                - Example: {"right_tactile_gripper": [0, 1]} for 2 tactile areas
-
-            tactile_sensors: dict[str, str] | None
-                Maps tactile keys to sensor type names.
-                - Used to select the correct encoder for each tactile input.
-                - Must match sensor names in tactile_input_config_file.json.
-                - Example: {"right_tactile_gripper": "FreeTacMan"}
-
-            action_mask: np.ndarray | None
-                Optional mask forwarded into ``Observation.action_masks``.
-                Shape ``(B, T, D) = (1, action_horizon, action_dim)``.
-                Invalid dimensions are held at zero throughout diffusion sampling.
-
-            action_index: int
-                Categorical progress in the fixed 30-frame chunk. It conditions
-                action, state, and tactile features but never truncates output steps.
 
             vlm_cache: Any | None
                 VLM cache returned by the chunk-start call. Supplying it skips
@@ -1154,41 +1207,12 @@ class FTP1InferenceWrapper:
             images=images,
             state=state,
             prompt=prompt,
-            chunk_start_state=chunk_start_state,
             tactiles=tactiles,
             tactile_function_areas=tactile_function_areas,
             tactile_sensors=tactile_sensors,
             action_mask=action_mask,
-            action_index=action_index,
         )
         timings['build_observation'] = time_module.perf_counter() - t0
-        if (
-            bool(getattr(self.model.config, "use_action_index_condition", False))
-            and action_index > 0
-            and rtc_prefix_actions is None
-        ):
-            raise ValueError("Indexed continuation requires rtc_prefix_actions")
-
-        rtc_prefix_actions_tensor = None
-        if rtc_prefix_actions is not None:
-            rtc_prefix_actions_norm = (
-                np.asarray(rtc_prefix_actions, dtype=np.float32).copy()
-                if self.skip_normalization
-                else self.normalize_action_for_rtc(rtc_prefix_actions)
-            )
-            if rtc_prefix_actions_norm.ndim == 2:
-                rtc_prefix_actions_norm = rtc_prefix_actions_norm[None, ...]
-            expected_rtc_shape = (1, self.model.config.action_horizon, self.model.action_dim)
-            if rtc_prefix_actions_norm.shape != expected_rtc_shape:
-                raise ValueError(
-                    f"rtc_prefix_actions shape mismatch: got {rtc_prefix_actions_norm.shape}, "
-                    f"expected {expected_rtc_shape}"
-                )
-            rtc_prefix_actions_tensor = torch.from_numpy(rtc_prefix_actions_norm).to(
-                dtype=torch.float32,
-                device=self.device,
-            )
-
         # Run model inference
         t0 = time_module.perf_counter()
         model_output = self.model.sample_actions(
@@ -1197,8 +1221,6 @@ class FTP1InferenceWrapper:
             num_steps=self.num_inference_steps,
             vlm_cache=vlm_cache,
             return_vlm_cache=return_vlm_cache,
-            rtc_prefix_actions=rtc_prefix_actions_tensor,
-            rtc_frozen_future_steps=rtc_frozen_future_steps,
         )
         if return_vlm_cache:
             action, returned_vlm_cache = model_output

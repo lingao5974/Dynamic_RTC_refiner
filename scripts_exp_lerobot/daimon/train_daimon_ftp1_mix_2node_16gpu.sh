@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
+if [ "$#" -ne 0 ]; then
+  echo "This launcher uses environment variables. Example: NUM_TRAIN_STEPS=2 bash $0" >&2
+  exit 2
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
-repo_id="daimon_joint_gripper_relative_no_force_v1"
+repo_id="daimon_tactile_rtc_contact_v16"
 current_time="$(date +%Y%m%d)"
-exp_name="${EXP_NAME:-daimon_ftp1_mix_2node_16gpu_bs384_${current_time}}"
+exp_name="${EXP_NAME:-daimon_tactile_rtc_late_touch_v17_2node}"
 conda_root="${CONDA_ROOT:-/workspace/mnt/lingao/conda}"
 conda_env_path="${CONDA_ENV_PATH:-${conda_root}/envs/ftp_policy}"
 conda_init_script="${conda_root}/etc/profile.d/conda.sh"
@@ -33,58 +37,10 @@ echo "Using conda environment: ${conda_env_path} (${python_bin})"
 # 在这里直接写 LeRobot 数据集路径。
 # 必须和 compute_norm_stats_daimon.sh 中使用的数据集列表保持一致。
 LEROBOT_DATA_DIRS=(
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0629_garbage_bag"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0707_garbage_bag"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0708_garbage_bag"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0711_garbage_bag"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0604_grape"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0713_grape"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0716_grape"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0718_grape"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0719_grape"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0720_cherry_tomato"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0722_cherry_tomato"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0723_cherry_tomato"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0725_cherry_tomato"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0727_senbei"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0729_senbei"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0730_senbei"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0801_senbei_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0801_senbei_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0728_bag"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0730_bag"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0731_bag_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0731_bag_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0805_chips_tang"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0806_chips_tang"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0807_chips_tang_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0807_chips_tang_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0819_chips_tang_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0819_chips_tang_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0820_chips_tang_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0820_chips_tang_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0810_disposable_cup_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0810_disposable_cup_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0811_disposable_cup_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0811_disposable_cup_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0812_disposable_cup"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0820_disposable_cup_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0820_disposable_cup_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0812_egg_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0812_egg_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0813_egg_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0813_egg_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0814_egg"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0814_egg_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0815_fries"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0816_fries"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0817_fries_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0817_fries_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0818_fries_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0818_fries_2"
+    "/workspace/mnt/lingao/data/sl_tactile/sl_tactile/test_chip"
 )
 
-checkpoint_base_dir="${CHECKPOINT_BASE_DIR:-/workspace/mnt/lingao/code/checkpoints/ftp}"
+checkpoint_base_dir="${CHECKPOINT_BASE_DIR:-/workspace/mnt/lingao/checkpoints/vtla_fs/from_code/ftp}"
 assets_base_dir="${ASSETS_BASE_DIR:-/workspace/mnt/lingao/model_code/ftp1-policy/assets}"
 cuda_visible_devices="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 nnodes="${NNODES:-2}"
@@ -93,7 +49,7 @@ master_addr="${MASTER_ADDR:-127.0.0.1}"
 master_port="${MASTER_PORT:-29500}"
 rdzv_timeout="${RDZV_TIMEOUT:-3600}"
 distributed_timeout="${TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-${rdzv_timeout}}"
-export OPENPI_DATA_HOME="${OPENPI_DATA_HOME:-/workspace/mnt/lingao/code/checkpoints/openpi}"
+export OPENPI_DATA_HOME="${OPENPI_DATA_HOME:-/workspace/mnt/lingao/checkpoints/pretrained/openpi}"
 export CUDA_VISIBLE_DEVICES="${cuda_visible_devices}"
 export JAX_PLATFORMS="${JAX_PLATFORMS:-cpu}"
 export XLA_PYTHON_CLIENT_PREALLOCATE="${XLA_PYTHON_CLIENT_PREALLOCATE:-false}"
@@ -102,19 +58,20 @@ export PYTHONPATH="${REPO_ROOT}/src:${REPO_ROOT}/packages/openpi-client/src:${PY
 export TORCH_DISTRIBUTED_TIMEOUT_SECONDS="${distributed_timeout}"
 
 batch_size="${BATCH_SIZE:-384}"
-num_train_steps="${NUM_TRAIN_STEPS:-80000}"
-log_interval="${LOG_INTERVAL:-100}"
-val_interval="${VAL_INTERVAL:-40000}"
-save_interval="${SAVE_INTERVAL:-10000}"
+num_train_steps="${NUM_TRAIN_STEPS:-300000}"
+log_interval="${LOG_INTERVAL:-500}"
+val_interval="${VAL_INTERVAL:-50000}"
+save_interval="${SAVE_INTERVAL:-2000}"
 keep_period="${KEEP_PERIOD:-10000}"
 max_episode_cache_size="${MAX_EPISODE_CACHE_SIZE:-4}"
-daimon_video_backend="${DAIMON_VIDEO_BACKEND:-lerobot}"
+daimon_video_backend="${DAIMON_VIDEO_BACKEND:-opencv}"
 lerobot_video_tolerance_s="${LEROBOT_VIDEO_TOLERANCE_S:-0.02}"
 lerobot_video_backend="${LEROBOT_VIDEO_BACKEND:-pyav}"
 use_episode_batch_sampler="${USE_EPISODE_BATCH_SAMPLER:-false}"
 num_workers="${NUM_WORKERS:-8}"
 val_num_workers="${VAL_NUM_WORKERS:-0}"
 use_torch_compile="${USE_TORCH_COMPILE:-false}"
+gradient_checkpointing_enable="${GRADIENT_CHECKPOINTING_ENABLE:-true}"
 use_wandb="${USE_WANDB:-false}"
 resume="${RESUME:-false}"
 overwrite="${OVERWRITE:-false}"
@@ -124,8 +81,12 @@ allow_random_init="${ALLOW_RANDOM_INIT:-false}"
 allow_daimon_layout_migration="${ALLOW_DAIMON_LAYOUT_MIGRATION:-true}"
 # The default legacy checkpoint is used only through guarded layout migration;
 # its optimizer and normalization state are not restored.
-default_pytorch_weight_path="/workspace/mnt/lingao/code/checkpoints/ftp_0831/ftp1/daimon_ftp1_lerobot_relative_no_force_v2/120000"
-pytorch_weight_path="${PYTORCH_WEIGHT_PATH-${default_pytorch_weight_path}}"
+default_pytorch_weight_path="/workspace/mnt/lingao/checkpoints/vtla_fs/from_code/ftp/ftp1/daimon_ftp1_mix_2node_16gpu_bs384_20260918/299999"
+if [ "${resume}" = "true" ] && [ -z "${PYTORCH_WEIGHT_PATH+x}" ]; then
+  pytorch_weight_path=""
+else
+  pytorch_weight_path="${PYTORCH_WEIGHT_PATH-${default_pytorch_weight_path}}"
+fi
 
 trim_spaces() {
   local value="$1"
@@ -271,7 +232,8 @@ fi
 
 echo "Launching Daimon FTP1: node_rank=${node_rank}/${nnodes}, gpus_per_node=${num_gpus}, world_size=${world_size}"
 echo "Rendezvous: ${master_addr}:${master_port}, rdzv_timeout=${rdzv_timeout}s, collective_timeout=${distributed_timeout}s, global_batch=${batch_size}"
-
+export NCCL_IB_DISABLE=0
+export NCCL_NET=IB
 if [ "${nnodes}" -gt 1 ] && [ "${ENABLE_NCCL_SETUP:-true}" = "true" ]; then
   setup_nccl_script="${SETUP_NCCL_SCRIPT:-${SCRIPT_DIR}/setup_nccl.sh}"
   if [ ! -f "${setup_nccl_script}" ]; then
@@ -336,7 +298,8 @@ TRAIN_ARGS=(
   "${DATA_ARGS[@]}"
   --image_size=224
   --tactile_history_frames=6
-  --tactile_modality=defm
+  --tactile_modality=defm_change
+  --rtc_max_delay=${RTC_MAX_DELAY:-3}
   --tactile_sensor_name=daimon
   --max-episode-cache-size=${max_episode_cache_size}
   --daimon-video-backend=${daimon_video_backend}
@@ -349,7 +312,7 @@ TRAIN_ARGS=(
   --num_train_steps=${num_train_steps}
   --log_interval=${log_interval}
   --val_interval=${val_interval}
-  --val_ratio=0.001
+  --val_ratio=${VAL_RATIO:-0.01}
   --save_interval=${save_interval}
   --keep_period=${keep_period}
   --num_workers=${num_workers}
@@ -364,7 +327,11 @@ TRAIN_ARGS=(
   --model.use_tactile_input
   --model.tactile_temporal_fusion
   --model.tactile_history_frames=6
-  --model.use_action_index_condition
+  --model.tactile_rtc
+  --model.tactile_rtc_late_fusion
+  --model.tactile_rtc_split_time=0.4
+  --model.tactile_rtc_prefix_steps=${RTC_MAX_DELAY:-3}
+  --model.attn_implementation=${ATTN_IMPLEMENTATION:-sdpa}
   --model.tactile_tokenizer_config.no_load_t3_pretrained_checkpoint
   --model.tactile_tokenizer_config.no_frozen_shared_chunk
   --proprioception_pose_rep=relative
@@ -394,6 +361,12 @@ if [ "${use_torch_compile}" = "true" ]; then
   TRAIN_ARGS+=(--use_torch_compile)
 else
   TRAIN_ARGS+=(--no-use_torch_compile)
+fi
+
+if [ "${gradient_checkpointing_enable}" = "true" ]; then
+  TRAIN_ARGS+=(--gradient_checkpointing_enable)
+else
+  TRAIN_ARGS+=(--no-gradient_checkpointing_enable)
 fi
 
 if [ "${use_episode_batch_sampler}" = "true" ]; then

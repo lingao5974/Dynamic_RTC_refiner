@@ -6,6 +6,7 @@ in distributed training scenarios.
 """
 
 import logging
+from dataclasses import replace
 import matplotlib
 import numpy as np
 import torch
@@ -14,6 +15,8 @@ from openpi.shared.wandb_compat import wandb
 from openpi.pose_utils import rot6d_to_mat
 import scipy.spatial.transform as st
 from openpi.normalization import apply_norm_stats
+from openpi.ftp1_rtc_metrics import aggregate_rtc_metric_stats
+from openpi.ftp1_rtc_metrics import compute_rtc_metric_stats
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
@@ -34,21 +37,53 @@ def combine_validation_action_masks(
     return mask
 
 
-def get_rtc_validation_prefix(
-    action_index: torch.Tensor | None,
-    normalized_gt_actions: torch.Tensor,
-) -> torch.Tensor | None:
-    """Use normalized GT as the prior plan when evaluating indexed continuation."""
-    if action_index is None:
-        return None
-    indices = torch.as_tensor(action_index, device=normalized_gt_actions.device)
-    if indices.ndim == 2 and indices.shape[1] == 1:
-        indices = indices[:, 0]
-    if indices.ndim != 1 or indices.shape[0] != normalized_gt_actions.shape[0]:
-        raise ValueError(
-            f"action_index must have shape ({normalized_gt_actions.shape[0]},), got {tuple(indices.shape)}"
+
+
+def sample_tactile_rtc_validation(
+    model, device, observation, normalized_gt_actions, *, seed=None, return_initial_actions=False,
+    return_tactile_ablation=False,
+):
+    """Evaluate the cache lifecycle with an oracle GT prefix.
+
+    This is conditional postfix accuracy, not deployed-prefix replay accuracy.
+    GT prefix contacts inside the simulated delay window are especially idealized:
+    those future measurements are unavailable when the tactile update is captured.
+    The deployment replay in eval_daimon_tactile_rtc.py uses the prior predicted
+    plan as its committed prefix instead.
+    """
+    if observation.initial_tactiles is None or observation.rtc_prefix_mask is None:
+        raise ValueError("Tactile RTC validation requires initial tactile and a prefix mask")
+    slow_observation = replace(
+        observation,
+        tactiles=observation.initial_tactiles,
+        rtc_prefix_mask=None,
+        index=None,
+        actions=None,
+    )
+    noise_kwargs = {}
+    if seed is not None:
+        generator = torch.Generator(device=device).manual_seed(seed)
+        noise_kwargs["noise"] = torch.randn(
+            normalized_gt_actions.shape, generator=generator, device=device, dtype=torch.float32
         )
-    return normalized_gt_actions if torch.any(indices > 0) else None
+    initial, cache = model.sample_actions(device, slow_observation, return_flow_cache=True, **noise_kwargs)
+    updated = model.sample_actions(
+        device,
+        observation,
+        flow_cache=cache,
+        rtc_prefix_actions=normalized_gt_actions,
+        rtc_prefix_mask=observation.rtc_prefix_mask,
+    )
+    if return_tactile_ablation:
+        # Change only tactile freshness: same cache, noisy start, GT committed
+        # prefix and integration settings. The initial plan alone is confounded
+        # by the additional prefix information available at update time.
+        stale = model.sample_actions(
+            device, replace(observation, tactiles=observation.initial_tactiles), flow_cache=cache,
+            rtc_prefix_actions=normalized_gt_actions, rtc_prefix_mask=observation.rtc_prefix_mask,
+        )
+        return updated, initial, stale
+    return (updated, initial) if return_initial_actions else updated
 
 
 def get_action_dim_labels(
@@ -199,6 +234,8 @@ def compute_validation_metrics(
     reserved_action_dim: int,
     error_quantile: float = 0.0,
     mape_threshold: float = 0.001,
+    initial_sample_actions: torch.Tensor | None = None,
+    stale_sample_actions: torch.Tensor | None = None,
 ) -> dict:
     """
     Compute validation metrics including RMSE and jitter metrics for different action parts and domains.
@@ -410,6 +447,25 @@ def compute_validation_metrics(
             else:
                 metrics_total[f'spc_PosErrMeter_{part_name}'] = -1.0
         
+    rtc_stats = {}
+    if initial_sample_actions is not None:
+        initial_unnorm, _, _ = prepare_unnormalized_validation_actions(
+            sample_actions=initial_sample_actions, gt_actions=gt_actions, action_masks=action_masks,
+            domain_names=domain_names, val_dataset=val_dataset,
+        )
+        stale_unnorm = None
+        if stale_sample_actions is not None:
+            stale_unnorm, _, _ = prepare_unnormalized_validation_actions(
+                sample_actions=stale_sample_actions, gt_actions=gt_actions, action_masks=action_masks,
+                domain_names=domain_names, val_dataset=val_dataset,
+            )
+        rtc_stats = compute_rtc_metric_stats(
+            initial_unnorm, sample_actions_unnorm, gt_actions_unnorm, action_masks_np,
+            single_arm_action_rep_dim=single_arm_action_rep_dim,
+            stale=stale_unnorm,
+        )
+        metrics_total.update(aggregate_rtc_metric_stats([rtc_stats]))
+
     # Compute domain-specific metrics (entire batch is from the same domain)
     metrics_by_domain = {}
     if domain_names is not None:  
@@ -424,6 +480,7 @@ def compute_validation_metrics(
     return {
         'total': metrics_total,
         'by_domain': metrics_by_domain,
+        'rtc_stats': rtc_stats,
     }
 
 
@@ -473,10 +530,12 @@ def aggregate_validation_metrics(val_infos: list) -> dict:
             else:
                 domain_metrics[domain][key] = -1.0
     
-    return {
-        'total': total_metrics,
-        'by_domain': domain_metrics,
-    }
+    total_metrics.update(aggregate_rtc_metric_stats(info.get('rtc_stats', {}) for info in val_infos))
+    for domain in domain_metrics:
+        domain_metrics[domain].update(aggregate_rtc_metric_stats(
+            info.get('rtc_stats', {}) for info in val_infos if domain in info.get('by_domain', {})
+        ))
+    return {'total': total_metrics, 'by_domain': domain_metrics}
 
 
 def aggregate_validation_metrics_across_ranks(val_infos: list, use_ddp: bool, device: torch.device | None = None) -> dict:

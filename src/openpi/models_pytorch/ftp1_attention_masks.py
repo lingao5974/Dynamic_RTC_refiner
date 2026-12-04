@@ -19,6 +19,7 @@ class ExpertAttentionLayout(AttentionLayout):
     tactile_pad_masks: torch.Tensor | None
     suffix_pad_masks: torch.Tensor
 
+
 def _build_branch_self_mask(pad_masks: torch.Tensor, att_masks: torch.Tensor | None = None) -> torch.Tensor:
     if att_masks is None:
         return pad_masks[:, :, None] * pad_masks[:, None, :]
@@ -55,10 +56,7 @@ def build_expert_attention_layout(
 ) -> ExpertAttentionLayout:
     prefix_block = _build_branch_self_mask(prefix_pad_masks)
     suffix_block = _build_branch_self_mask(suffix_pad_masks, suffix_att_masks)
-    if tactile_pad_masks is not None:
-        tactile_block = _build_branch_self_mask(tactile_pad_masks)
-    else:
-        tactile_block = None
+    tactile_block = _build_branch_self_mask(tactile_pad_masks) if tactile_pad_masks is not None else None
 
     batch_size = prefix_pad_masks.shape[0]
     prefix_len = prefix_pad_masks.shape[1]
@@ -100,26 +98,12 @@ def build_expert_attention_layout(
     )
 
 
-def build_action_static_prefill_layout(
-    prefix_pad_masks: torch.Tensor,
-    static_suffix_pad_masks: torch.Tensor,
-    static_suffix_att_masks: torch.Tensor,
-) -> AttentionLayout:
-    static_to_prefix = static_suffix_pad_masks[:, :, None] * prefix_pad_masks[:, None, :]
-    static_to_static = make_att_2d_masks(static_suffix_pad_masks, static_suffix_att_masks)
-    return AttentionLayout(
-        att_2d_masks=torch.cat([static_to_prefix, static_to_static], dim=2),
-        position_ids=torch.sum(prefix_pad_masks, dim=-1)[:, None] + torch.cumsum(static_suffix_pad_masks, dim=1) - 1,
-    )
-
-
 def build_action_denoise_layout(
     prefix_pad_masks: torch.Tensor,
     suffix_pad_masks: torch.Tensor,
     suffix_att_masks: torch.Tensor,
     *,
     tactile_pad_masks: torch.Tensor | None = None,
-    cached_static_suffix_pad_masks: torch.Tensor | None = None,
 ) -> AttentionLayout:
     action_to_vlm = suffix_pad_masks[:, :, None] * prefix_pad_masks[:, None, :]
     action_to_action = make_att_2d_masks(suffix_pad_masks, suffix_att_masks)
@@ -128,16 +112,6 @@ def build_action_denoise_layout(
         action_to_tactile = suffix_pad_masks[:, :, None] * tactile_pad_masks[:, None, :]
         att_2d_masks = torch.cat([action_to_vlm, action_to_tactile, action_to_action], dim=2)
         prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None] + torch.sum(tactile_pad_masks, dim=-1)[:, None]
-    elif cached_static_suffix_pad_masks is not None:
-        action_to_static = suffix_pad_masks[:, :, None] * cached_static_suffix_pad_masks[:, None, :]
-        att_2d_masks = torch.cat([action_to_vlm, action_to_static, action_to_action], dim=2)
-        prefix_offsets = (
-            torch.sum(prefix_pad_masks, dim=-1)[:, None]
-            + torch.sum(
-                cached_static_suffix_pad_masks,
-                dim=-1,
-            )[:, None]
-        )
     else:
         att_2d_masks = torch.cat([action_to_vlm, action_to_action], dim=2)
         prefix_offsets = torch.sum(prefix_pad_masks, dim=-1)[:, None]

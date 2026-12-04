@@ -1,0 +1,44 @@
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+*.egg-info/
+/build/
+/dist/
+.coverage
+htmlcov/
+
+# Local credentials and agent settings
+.env
+.env.*
+!.env.example
+!.env.*.example
+/.aws/
+/.ssh/
+/.codex/
+/.agents/
+
+# Training weights, datasets, and generated run artifacts
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+/checkpoints/
+/data/
+/output/
+/outputs/
+/tmp/
+/wandb/
+/logs/
+events.out.tfevents.*
+
+# Editor and runtime temporary files
+*.log
+*.swp
+*.swo
+*~
+.DS_Store

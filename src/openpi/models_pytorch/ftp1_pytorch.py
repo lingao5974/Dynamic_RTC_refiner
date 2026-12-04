@@ -1,4 +1,6 @@
 from dataclasses import dataclass
+from dataclasses import fields
+from dataclasses import replace
 import logging
 import math
 
@@ -6,9 +8,9 @@ import torch
 from torch import Tensor
 from torch import nn
 import torch.nn.functional as F  # noqa: N812
+from torch.utils._pytree import tree_map
 from transformers.cache_utils import DynamicCache
 
-from openpi.daimon_action_layout import DAIMON_RTC_FROZEN_FUTURE_STEPS
 from openpi.ftp1_action_groups import compute_weighted_masked_loss
 from openpi.ftp1_action_groups import zero_invalid_action_dims
 import openpi.models.gemma as _gemma
@@ -27,7 +29,7 @@ import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
 
 @dataclass(frozen=True)
 class FTP1VLMCache:
-    """Per-plan VLM cache reused by indexed realtime replanning."""
+    """Visual prefix cache bound to a single model and action chunk."""
 
     past_key_values: DynamicCache
     prefix_pad_masks: Tensor
@@ -35,90 +37,64 @@ class FTP1VLMCache:
     model_id: int
 
 
-def build_rtc_preserved_output_mask(
-    action_index: Tensor,
+@dataclass(frozen=True)
+class FTP1FlowCache:
+    """Immutable chunk-start context and partially denoised actions."""
+
+    vlm_cache: FTP1VLMCache
+    x_split: Tensor
+    observation: object
+    split_time: float
+    num_steps: int
+
+
+def _snapshot_flow_observation(observation):
+    """Own the chunk's static inputs without retaining targets or copying VLM K/V."""
+    transient = {"actions", "action_loss_weights", "initial_tactiles", "index", "rtc_prefix_mask"}
+    snapshot = {
+        field.name: tree_map(
+            lambda value: value.detach().clone() if isinstance(value, Tensor) else value,
+            getattr(observation, field.name),
+        )
+        for field in fields(observation)
+        if field.name not in transient | {"tactiles"}
+    }
+    # Continuations replace tactile values before consuming them. Retain only an
+    # owned mapping here so the serving wrapper can check the original sensor keys.
+    snapshot["tactiles"] = None if observation.tactiles is None else dict.fromkeys(observation.tactiles)
+    return replace(observation, **snapshot, **dict.fromkeys(transient))
+
+
+def build_rtc_prefix_mask(
+    index: Tensor,
     *,
     action_horizon: int,
     frozen_future_steps: int,
     action_masks: Tensor | None = None,
 ) -> Tensor:
-    """Build the output-preservation mask for the old prefix plus committed future steps."""
+    """Freeze all actions before index + delay; index zero is a cold start."""
     if frozen_future_steps < 0:
         raise ValueError("frozen_future_steps must be non-negative")
-    target_device = action_masks.device if action_masks is not None else action_index.device
-    action_index = torch.as_tensor(action_index, dtype=torch.long, device=target_device)
-    if action_index.ndim == 2 and action_index.shape[1] == 1:
-        action_index = action_index[:, 0]
-    if action_index.ndim != 1:
-        raise ValueError(f"action_index must have shape (B,), got {tuple(action_index.shape)}")
-    if torch.any((action_index < 0) | (action_index >= action_horizon)):
-        raise ValueError(f"action_index must be in [0, {action_horizon})")
+    target_device = action_masks.device if action_masks is not None else index.device
+    index = torch.as_tensor(index, dtype=torch.long, device=target_device)
+    if index.ndim == 2 and index.shape[1] == 1:
+        index = index[:, 0]
+    if index.ndim != 1:
+        raise ValueError(f"index must have shape (B,), got {tuple(index.shape)}")
+    if torch.any((index < 0) | (index >= action_horizon)):
+        raise ValueError(f"index must be in [0, {action_horizon})")
 
     # Index zero is a cold start and has no previous plan to freeze.
     frozen_until = torch.where(
-        action_index > 0,
-        torch.clamp(action_index + frozen_future_steps, max=action_horizon),
-        torch.zeros_like(action_index),
+        index > 0,
+        torch.clamp(index + frozen_future_steps, max=action_horizon),
+        torch.zeros_like(index),
     )
-    steps = torch.arange(action_horizon, device=action_index.device)
+    steps = torch.arange(action_horizon, device=index.device)
     mask = steps[None, :] < frozen_until[:, None]
     if action_masks is None:
         return mask[:, :, None]
-    return mask[:, :, None] & action_masks.to(dtype=torch.bool, device=action_index.device)
-
-
-def build_indexed_action_token_mask(
-    action_index: Tensor,
-    *,
-    action_horizon: int,
-    action_masks: Tensor | None = None,
-) -> Tensor:
-    """Mask already-executed action tokens while retaining the current and future tokens."""
-    target_device = action_masks.device if action_masks is not None else action_index.device
-    action_index = torch.as_tensor(action_index, dtype=torch.long, device=target_device)
-    if action_index.ndim == 2 and action_index.shape[1] == 1:
-        action_index = action_index[:, 0]
-    if action_index.ndim != 1:
-        raise ValueError(f"action_index must have shape (B,), got {tuple(action_index.shape)}")
-    if torch.any((action_index < 0) | (action_index >= action_horizon)):
-        raise ValueError(f"action_index must be in [0, {action_horizon})")
-
-    steps = torch.arange(action_horizon, device=target_device)
-    token_mask = steps[None, :] >= action_index[:, None]
-    if action_masks is not None:
-        token_mask = token_mask & action_masks.to(dtype=torch.bool, device=target_device).any(dim=-1)
-    return token_mask
-
-
-def build_rtc_clean_prefix_mask(
-    action_index: Tensor,
-    *,
-    action_horizon: int,
-    frozen_future_steps: int,
-    action_masks: Tensor | None = None,
-) -> Tensor:
-    """Build the clean conditioning window [action_index, action_index + frozen_future_steps)."""
-    if frozen_future_steps < 0:
-        raise ValueError("frozen_future_steps must be non-negative")
-    target_device = action_masks.device if action_masks is not None else action_index.device
-    action_index = torch.as_tensor(action_index, dtype=torch.long, device=target_device)
-    if action_index.ndim == 2 and action_index.shape[1] == 1:
-        action_index = action_index[:, 0]
-    if action_index.ndim != 1:
-        raise ValueError(f"action_index must have shape (B,), got {tuple(action_index.shape)}")
-    if torch.any((action_index < 0) | (action_index >= action_horizon)):
-        raise ValueError(f"action_index must be in [0, {action_horizon})")
-
-    steps = torch.arange(action_horizon, device=target_device)
-    clean_until = torch.clamp(action_index + frozen_future_steps, max=action_horizon)
-    mask = (
-        (action_index[:, None] > 0)
-        & (steps[None, :] >= action_index[:, None])
-        & (steps[None, :] < clean_until[:, None])
-    )
-    if action_masks is None:
-        return mask[:, :, None]
-    return mask[:, :, None] & action_masks.to(dtype=torch.bool, device=target_device)
+    return mask[:, :, None] & action_masks.to(dtype=torch.bool, device=index.device)
 
 
 def apply_rtc_clean_constraint(latent: Tensor, prefix_actions: Tensor, clean_mask: Tensor) -> Tensor:
@@ -132,7 +108,6 @@ def build_per_action_flow_time(
     batch_size: int,
     action_horizon: int,
     clean_prefix_mask: Tensor | None = None,
-    action_token_masks: Tensor | None = None,
 ) -> Tensor:
     """Expand a sample time to action tokens and mark clean/masked tokens as data time zero."""
     if base_time.ndim == 1 and base_time.shape == (batch_size,):
@@ -156,13 +131,6 @@ def build_per_action_flow_time(
             )
         action_time = torch.where(clean_token_mask, torch.zeros_like(action_time), action_time)
 
-    if action_token_masks is not None:
-        if action_token_masks.shape != action_time.shape:
-            raise ValueError(
-                f"Action-token mask must have shape {tuple(action_time.shape)}, "
-                f"got {tuple(action_token_masks.shape)}"
-            )
-        action_time = torch.where(action_token_masks, action_time, torch.zeros_like(action_time))
     return action_time
 
 
@@ -209,9 +177,7 @@ class FTP1Pytorch(nn.Module):
             use_state_adarms_cond=(config.state_input_mode == "adarms"),
             precision=config.dtype,
         )
-        self.vlm_cache_num_layers = int(
-            self.paligemma_with_expert.paligemma.config.text_config.num_hidden_layers
-        )
+        self.vlm_cache_num_layers = int(self.paligemma_with_expert.paligemma.config.text_config.num_hidden_layers)
 
         self.state_input_mode = config.state_input_mode
         if self.state_input_mode == "none":
@@ -230,26 +196,6 @@ class FTP1Pytorch(nn.Module):
 
         self.time_mlp_in = nn.Linear(action_expert_config.width, action_expert_config.width)
         self.time_mlp_out = nn.Linear(action_expert_config.width, action_expert_config.width)
-        self.use_action_index_condition = bool(config.use_action_index_condition)
-        if self.use_action_index_condition:
-            if self.state_input_mode == "none":
-                raise ValueError("use_action_index_condition requires a state input branch")
-            if tactile_expert_config is None:
-                raise ValueError("use_action_index_condition requires the tactile input branch")
-            state_width = (
-                paligemma_config.width if self.state_input_mode == "vl_expert" else action_expert_config.width
-            )
-            self.action_index_proj = nn.Linear(config.action_horizon, action_expert_config.width)
-            self.state_index_proj = nn.Linear(config.action_horizon, state_width)
-            self.tactile_index_proj = nn.Linear(config.action_horizon, tactile_expert_config.width)
-            # Learned DiT-side state positions: 0 is the fixed chunk-start state,
-            # 1 is the refreshed current/indexed state. This is deliberately
-            # separate from the categorical action-index projections below.
-            self.state_position_embedding = nn.Embedding(2, state_width)
-            nn.init.normal_(self.state_position_embedding.weight, mean=0.0, std=0.02)
-            for projection in (self.action_index_proj, self.state_index_proj, self.tactile_index_proj):
-                nn.init.zeros_(projection.weight)
-                nn.init.zeros_(projection.bias)
         torch.set_float32_matmul_precision("high")
         # self.sample_actions = torch.compile(self.sample_actions, mode="max-autotune")
 
@@ -335,7 +281,6 @@ class FTP1Pytorch(nn.Module):
             return self.paligemma_with_expert.gemma_tactile_expert.model.layers[0].self_attn.q_proj.weight.dtype
         return self._get_action_branch_dtype()
 
-
     def _resolve_attn_implementation(self, *, for_inference: bool) -> str:
         attn_impl = str(getattr(self.config, "attn_implementation", "eager"))
         if for_inference and attn_impl == "flash_attention_2":
@@ -359,6 +304,7 @@ class FTP1Pytorch(nn.Module):
         action_active_tail_tokens: int,
         tactile_embs: Tensor | None = None,
         tactile_pad_masks: Tensor | None = None,
+        tactile_batch_indices: Tensor | None = None,
         attn_implementation: str | None = None,
     ) -> Tensor:
         if (
@@ -387,7 +333,7 @@ class FTP1Pytorch(nn.Module):
             dtype=self._get_action_branch_dtype(),
         )
 
-        if tactile_embs is not None:
+        if self.use_tactile_expert_branch:
             outputs, _ = self.paligemma_with_expert.forward(
                 attention_mask=att_2d_masks_4d,
                 position_ids=expert_layout.position_ids,
@@ -396,6 +342,7 @@ class FTP1Pytorch(nn.Module):
                 use_cache=False,
                 adarms_cond=[None, None, adarms_cond],
                 adarms_active_tail_tokens=[None, None, action_active_tail_tokens],
+                tactile_batch_indices=tactile_batch_indices,
             )
             return outputs[2]
 
@@ -411,54 +358,11 @@ class FTP1Pytorch(nn.Module):
         return outputs[1]
 
     def _preprocess_observation(self, observation, *, train=True):
-        """Helper method to preprocess observation."""
-        # images, img_masks, lang_tokens, lang_masks, state, tactiles, tactile_function_areas, domain_names
-        observation = _preprocessing.preprocess_observation_pytorch(observation, train=train, image_keys=None)
-        action_masks = observation.action_masks
-        if action_masks is not None and action_masks.dtype != torch.bool:
-            action_masks = action_masks > 0
-        return (
-            list(observation.images.values()),
-            list(observation.image_masks.values()),
-            observation.tokenized_prompt,
-            observation.tokenized_prompt_mask,
-            observation.state,
-            observation.state_masks,
-            observation.chunk_start_state,
-            observation.chunk_start_state_masks,
-            observation.tactiles if hasattr(observation, "tactiles") and observation.tactiles is not None else None,
-            observation.tactile_function_areas
-            if hasattr(observation, "tactile_function_areas") and observation.tactile_function_areas is not None
-            else None,
-            observation.tactile_sensors
-            if hasattr(observation, "tactile_sensors") and observation.tactile_sensors is not None
-            else None,
-            observation.domain_names
-            if hasattr(observation, "domain_names") and observation.domain_names is not None
-            else None,
-            action_masks,
-            observation.action_loss_weights,
-            observation.action_index,
-        )
-
-    def _embed_action_index(self, action_index: Tensor | None, batch_size: int, device: torch.device):
-        if not self.use_action_index_condition:
-            return None, None, None
-        if action_index is None:
-            raise ValueError("action_index is required when use_action_index_condition=True")
-        action_index = torch.as_tensor(action_index, dtype=torch.long, device=device)
-        if action_index.ndim == 2 and action_index.shape[1] == 1:
-            action_index = action_index[:, 0]
-        if action_index.shape != (batch_size,):
-            raise ValueError(f"action_index must have shape ({batch_size},), got {tuple(action_index.shape)}")
-        if torch.any((action_index < 0) | (action_index >= self.config.action_horizon)):
-            raise ValueError(f"action_index must be in [0, {self.config.action_horizon})")
-        one_hot = F.one_hot(action_index, num_classes=self.config.action_horizon)
-        return (
-            self.action_index_proj(one_hot.to(dtype=self.action_index_proj.weight.dtype)),
-            self.state_index_proj(one_hot.to(dtype=self.state_index_proj.weight.dtype)),
-            self.tactile_index_proj(one_hot.to(dtype=self.tactile_index_proj.weight.dtype)),
-        )
+        """Preprocess RGB once and retain named observation fields."""
+        prepared = _preprocessing.preprocess_observation_pytorch(observation, train=train, image_keys=None)
+        if prepared.action_masks is not None:
+            prepared.action_masks = prepared.action_masks > 0
+        return prepared
 
     def _validate_vlm_cache(self, cache: FTP1VLMCache, batch_size: int, device: torch.device) -> None:
         device = torch.device(device)
@@ -501,15 +405,8 @@ class FTP1Pytorch(nn.Module):
         self,
         state: Tensor,
         state_masks: Tensor | None,
-        *,
-        position_id: int | None = None,
     ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
         state_embs_raw = self.state_encoder(state)
-        if position_id is not None:
-            if not self.use_action_index_condition:
-                raise ValueError("state position embeddings require use_action_index_condition=True")
-            position = self.state_position_embedding.weight[position_id]
-            state_embs_raw = state_embs_raw + position[None, None, :].to(dtype=state_embs_raw.dtype)
         if state_masks is None:
             state_pad_masks = torch.ones(state.shape[0], state.shape[1], dtype=torch.bool, device=state.device)
         else:
@@ -553,9 +450,7 @@ class FTP1Pytorch(nn.Module):
             )
         leading_token_count = suffix_token_count - action_token_count
         if leading_token_count < 0:
-            raise ValueError(
-                f"Suffix has fewer tokens ({suffix_token_count}) than actions ({action_token_count})"
-            )
+            raise ValueError(f"Suffix has fewer tokens ({suffix_token_count}) than actions ({action_token_count})")
         if leading_token_count == 0:
             return adarms_cond
         leading = torch.zeros(
@@ -581,7 +476,9 @@ class FTP1Pytorch(nn.Module):
         time = time_beta * 0.999 + 0.001
         return time.to(dtype=torch.float32, device=device)
 
-    def embed_prefix(self, images, img_masks, lang_tokens, lang_masks) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def embed_prefix(
+        self, images, img_masks, lang_tokens, lang_masks
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Embed images with SigLIP and language tokens with embedding layer to prepare
         for PaliGemma transformer processing.
         """
@@ -639,8 +536,6 @@ class FTP1Pytorch(nn.Module):
         self,
         noisy_actions,
         timestep,
-        action_index_emb: Tensor | None = None,
-        action_token_masks: Tensor | None = None,
     ):
         """Embed state, noisy_actions, timestep to prepare for Expert Gemma processing."""
         embs = []
@@ -674,20 +569,6 @@ class FTP1Pytorch(nn.Module):
             return self.action_in_proj(noisy_actions)  # (B, T, 32) --> (B, T, 1024)
 
         action_emb = self._apply_checkpoint(action_proj_func, noisy_actions)
-        if action_index_emb is not None:
-            action_emb = action_emb + action_index_emb[:, None, :].to(dtype=action_emb.dtype)
-        if action_token_masks is None:
-            action_token_masks = torch.ones(
-                noisy_actions.shape[:2], dtype=torch.bool, device=noisy_actions.device
-            )
-        else:
-            action_token_masks = action_token_masks.to(dtype=torch.bool, device=noisy_actions.device)
-            if action_token_masks.shape != noisy_actions.shape[:2]:
-                raise ValueError(
-                    f"Action-token mask shape must be {tuple(noisy_actions.shape[:2])}, "
-                    f"got {tuple(action_token_masks.shape)}"
-                )
-        action_emb = action_emb * action_token_masks.unsqueeze(-1).to(dtype=action_emb.dtype)
 
         # time MLP (for adaRMS)
         def time_mlp_func(time_emb):
@@ -706,8 +587,7 @@ class FTP1Pytorch(nn.Module):
         # embs = [T action tokens], timestamp is an independent adarms_cond token (timestamps transformed through 1 MLP)
 
         bsize = noisy_actions.shape[0]
-        action_time_mask = action_token_masks
-        pad_masks.append(action_time_mask)
+        pad_masks.append(torch.ones(noisy_actions.shape[:2], dtype=torch.bool, device=noisy_actions.device))
 
         # Set attention masks so that image, language and state inputs do not attend to action tokens
         att_masks += [1] + ([0] * (self.config.action_horizon - 1))
@@ -719,7 +599,7 @@ class FTP1Pytorch(nn.Module):
 
         return embs, pad_masks, att_masks, adarms_cond  # (B, N, D), (B, N), (B, N), (B, 1024)
 
-    def embed_tactile(self, tactiles, tactile_function_areas, tactile_sensors, index_emb: Tensor | None = None):
+    def embed_tactile(self, tactiles, tactile_function_areas, tactile_sensors):
         """Embed tactile inputs using FTP1HptTactileEncoder."""
         if (
             not self.config.use_tactile_input
@@ -742,45 +622,89 @@ class FTP1Pytorch(nn.Module):
 
         if tactile_embs is None:
             return None, None
-        if index_emb is not None:
-            tactile_embs = tactile_embs + (
-                index_emb[:, None, :].to(dtype=tactile_embs.dtype)
-                * tactile_pad_masks.unsqueeze(-1).to(dtype=tactile_embs.dtype)
-            )
         return tactile_embs, tactile_pad_masks
 
-    def forward(self, observation, actions, noise=None, time=None) -> Tensor:
+    def _embed_flow_tactile(self, tactiles, function_areas, sensors, time):
+        """Encode only late-flow rows; the global time also gates clean RTC tokens."""
+        if not getattr(self.config, "tactile_rtc_late_fusion", False):
+            tokens, masks = self.embed_tactile(tactiles, function_areas, sensors)
+            return tokens, masks, None
+        if time.ndim != 1:
+            raise ValueError("Late tactile gating requires one global flow time per sample")
+        indices = torch.nonzero(time <= self.config.tactile_rtc_split_time, as_tuple=True)[0]
+        if indices.numel() == 0:
+            return None, None, None
+        if indices.numel() == time.shape[0]:
+            tokens, masks = self.embed_tactile(tactiles, function_areas, sensors)
+            if tokens is None:
+                raise ValueError("Late flow samples require valid tactile inputs and metadata")
+            return tokens, masks, None
+        if tactiles is None:
+            raise ValueError("Late flow samples require tactile inputs")
+        selected = {key: value.index_select(0, indices) for key, value in tactiles.items()}
+        selected_areas = (
+            None if function_areas is None
+            else {key: value.index_select(0, indices) for key, value in function_areas.items()}
+        )
+        selected_sensors = None
+        if sensors is not None:
+            rows = indices.tolist()
+            selected_sensors = {key: [values[row] for row in rows] for key, values in sensors.items()}
+        tokens, masks = self.embed_tactile(selected, selected_areas, selected_sensors)
+        if tokens is None:
+            raise ValueError("Late flow samples require valid tactile inputs and metadata")
+        batch_size = time.shape[0]
+        full_tokens = tokens.new_zeros((batch_size, *tokens.shape[1:])).index_copy(0, indices, tokens)
+        full_masks = masks.new_zeros((batch_size, *masks.shape[1:])).index_copy(0, indices, masks)
+        return full_tokens, full_masks, indices
+
+    def forward(self, observation, actions=None, noise=None, time=None) -> dict[str, Tensor]:
+        if actions is None:
+            actions = observation.actions
+        if actions is None:
+            raise ValueError("Training requires observation.actions or an explicit actions argument")
+        if not getattr(getattr(self, "config", None), "tactile_rtc", False):
+            return self._forward_flow_loss(observation, actions, noise=noise, time=time)
+        if observation.index is None or observation.action_masks is None:
+            raise ValueError("RTC training requires observation.index and action_masks")
+        index = observation.index.to(device=actions.device)
+        if index.dtype not in (torch.int32, torch.int64) or index.shape != (actions.shape[0],):
+            raise ValueError("RTC index must be an integer tensor with shape (B,)")
+        prefix = build_rtc_prefix_mask(
+            index,
+            action_horizon=actions.shape[1],
+            frozen_future_steps=getattr(self.config, "tactile_rtc_prefix_steps", 3),
+        ).squeeze(-1)
+        if observation.rtc_prefix_mask is not None and not torch.equal(
+            observation.rtc_prefix_mask.to(device=actions.device, dtype=torch.bool), prefix
+        ):
+            raise ValueError("RTC prefix mask must match index + tactile_rtc_prefix_steps (index=0 is a cold start)")
+        weights = observation.action_loss_weights
+        if weights is None:
+            weights = torch.ones_like(actions)
+        weights = weights * (~prefix)[..., None]
+        if not ((weights > 0) & (observation.action_masks > 0)).flatten(1).any(dim=1).all():
+            raise ValueError("Every RTC sample must leave at least one valid supervised postfix action")
+        # One observation, one flow time, one forward and one postfix loss.
+        # RGB/state stay anchored to the chunk start; tactile corresponds to index.
+        observation = replace(observation, rtc_prefix_mask=prefix, action_loss_weights=weights)
+        result = self._forward_flow_loss(observation, actions, noise=noise, time=time)
+        result["supervised_steps"] = ((weights > 0) & (observation.action_masks > 0)).any(-1).float().sum(-1).mean()
+        return result
+
+    def _forward_flow_loss(
+        self, observation, actions, noise=None, time=None, *, preprocessed=None
+    ) -> dict[str, Tensor]:
         """Do a full training forward pass and compute the loss (batch_size x num_steps x num_motors)"""
 
-        (
-            images,
-            img_masks,
-            lang_tokens,
-            lang_masks,
-            state,
-            state_masks,
-            chunk_start_state,
-            chunk_start_state_masks,
-            tactiles,
-            tactile_function_areas,
-            tactile_sensors,
-            domain_names,
-            action_masks,
-            action_loss_weights,
-            action_index,
-        ) = self._preprocess_observation(observation, train=True)
-
-        action_index_emb, state_index_emb, tactile_index_emb = self._embed_action_index(
-            action_index,
-            actions.shape[0],
-            actions.device,
-        )
-
-        if self.use_action_index_condition:
-            if action_masks is None:
-                raise ValueError("Indexed action training requires action_masks")
-            if action_loss_weights is None:
-                raise ValueError("Indexed action training requires action_loss_weights")
+        prepared = preprocessed if preprocessed is not None else self._preprocess_observation(observation, train=True)
+        images = list(prepared.images.values())
+        img_masks = list(prepared.image_masks.values())
+        lang_tokens, lang_masks = prepared.tokenized_prompt, prepared.tokenized_prompt_mask
+        state, state_masks = prepared.state, prepared.state_masks
+        tactiles = prepared.tactiles
+        tactile_function_areas, tactile_sensors = prepared.tactile_function_areas, prepared.tactile_sensors
+        action_masks, action_loss_weights = prepared.action_masks, prepared.action_loss_weights
 
         if actions.shape[-1] != self.action_dim:
             raise ValueError(
@@ -796,42 +720,21 @@ class FTP1Pytorch(nn.Module):
             )
         if action_loss_weights is not None and action_loss_weights.shape != actions.shape:
             raise ValueError(
-                "Action-loss-weight shape mismatch: "
-                f"got {action_loss_weights.shape}, expected {actions.shape}."
+                f"Action-loss-weight shape mismatch: got {action_loss_weights.shape}, expected {actions.shape}."
             )
-        if self.use_action_index_condition:
-            supervised_per_sample = (
-                ((action_masks > 0) & (action_loss_weights > 0)).reshape(actions.shape[0], -1).any(dim=1)
-            )
-            if not torch.all(supervised_per_sample):
-                raise ValueError("Every indexed action sample must contain at least one supervised valid element")
         if noise is None:
             noise = self.sample_noise(actions.shape, actions.device)  # (B, T, D)
 
         if time is None:
             time = self.sample_time(actions.shape[0], actions.device)  # (B, )
 
-        action_token_masks = None
-        if self.use_action_index_condition:
-            action_token_masks = build_indexed_action_token_mask(
-                action_index,
-                action_horizon=self.config.action_horizon,
-                action_masks=action_masks,
-            )
-            clean_prefix_mask = build_rtc_clean_prefix_mask(
-                action_index,
-                action_horizon=self.config.action_horizon,
-                frozen_future_steps=DAIMON_RTC_FROZEN_FUTURE_STEPS,
-                action_masks=action_masks,
-            )
-            # FTP1 uses t=0 for data and t=1 for noise. The committed RTC
-            # window is therefore kept clean while only the postfix is noised.
+        if getattr(observation, "rtc_prefix_mask", None) is not None:
+            clean_prefix_mask = observation.rtc_prefix_mask.to(device=actions.device, dtype=torch.bool)
             action_time = build_per_action_flow_time(
                 time,
                 batch_size=actions.shape[0],
                 action_horizon=self.config.action_horizon,
                 clean_prefix_mask=clean_prefix_mask,
-                action_token_masks=action_token_masks,
             )
             time_expanded = action_time[:, :, None]
         else:
@@ -841,8 +744,6 @@ class FTP1Pytorch(nn.Module):
             time_expanded = time[:, None, None]  # (B, 1, 1)
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
-        if action_token_masks is not None:
-            x_t = x_t * action_token_masks[:, :, None].to(dtype=x_t.dtype)
         # Invalid layout slots (including all Daimon force channels)
         # must not enter the shared action expert as random diffusion noise.
         x_t = zero_invalid_action_dims(x_t, action_masks)
@@ -852,36 +753,24 @@ class FTP1Pytorch(nn.Module):
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(
             x_t,
             action_time,
-            action_index_emb,
-            action_token_masks,
         )  # dim=1024 for 300m gemma
-        tactile_embs, tactile_pad_masks = self.embed_tactile(
-            tactiles, tactile_function_areas, tactile_sensors, tactile_index_emb
+        tactile_embs, tactile_pad_masks, tactile_batch_indices = self._embed_flow_tactile(
+            tactiles, tactile_function_areas, tactile_sensors, time
         )
-        if self.config.use_tactile_input and tactile_embs is None:
+        if (
+            self.config.use_tactile_input
+            and tactile_embs is None
+            and not getattr(self.config, "tactile_rtc_late_fusion", False)
+        ):
             raise ValueError(
                 "self.config.use_tactile_input=True, requires valid tactile inputs, but tactile embeddings are None."
             )
 
-        chunk_start_state_pack = None
         if self.state_input_mode != "none":
-            current_position_id = 1 if self.use_action_index_condition else None
             state_embs_raw, state_embs, state_pad_masks, state_att_masks = self._encode_state_tokens(
                 state,
                 state_masks,
-                position_id=current_position_id,
             )
-            if state_index_emb is not None:
-                state_embs_raw = state_embs_raw + state_index_emb[:, None, :].to(dtype=state_embs_raw.dtype)
-                state_embs = state_embs_raw * state_pad_masks.unsqueeze(-1).to(dtype=state_embs_raw.dtype)
-            if self.use_action_index_condition:
-                if chunk_start_state is None:
-                    raise ValueError("chunk_start_state is required when use_action_index_condition=True")
-                chunk_start_state_pack = self._encode_state_tokens(
-                    chunk_start_state,
-                    chunk_start_state_masks,
-                    position_id=0,
-                )
 
         if self.state_input_mode == "vl_expert":
             prefix_embs = torch.cat([state_embs, prefix_embs], dim=1)
@@ -891,18 +780,8 @@ class FTP1Pytorch(nn.Module):
             suffix_embs = torch.cat([state_embs, suffix_embs], dim=1)
             suffix_pad_masks = torch.cat([state_pad_masks, suffix_pad_masks], dim=1)
             suffix_att_masks = torch.cat([state_att_masks, suffix_att_masks], dim=1)
-            if chunk_start_state_pack is not None:
-                _, chunk_start_embs, chunk_start_pad_masks, chunk_start_att_masks = chunk_start_state_pack
-                suffix_embs = torch.cat([chunk_start_embs, suffix_embs], dim=1)
-                suffix_pad_masks = torch.cat([chunk_start_pad_masks, suffix_pad_masks], dim=1)
-                suffix_att_masks = torch.cat([chunk_start_att_masks, suffix_att_masks], dim=1)
         elif self.state_input_mode == "adarms":
             adarms_cond = self._build_adarms_cond_from_state(state_embs_raw, adarms_cond)
-            if chunk_start_state_pack is not None:
-                _, chunk_start_embs, chunk_start_pad_masks, chunk_start_att_masks = chunk_start_state_pack
-                suffix_embs = torch.cat([chunk_start_embs, suffix_embs], dim=1)
-                suffix_pad_masks = torch.cat([chunk_start_pad_masks, suffix_pad_masks], dim=1)
-                suffix_att_masks = torch.cat([chunk_start_att_masks, suffix_att_masks], dim=1)
         else:
             pass
 
@@ -926,6 +805,7 @@ class FTP1Pytorch(nn.Module):
             action_active_tail_tokens=action_active_tail_tokens,
             tactile_embs=tactile_embs if self.use_tactile_expert_branch else None,
             tactile_pad_masks=tactile_pad_masks if self.use_tactile_expert_branch else None,
+            tactile_batch_indices=tactile_batch_indices,
             attn_implementation=self._resolve_attn_implementation(for_inference=False),
         )
 
@@ -945,10 +825,18 @@ class FTP1Pytorch(nn.Module):
             action_loss_weights=action_loss_weights,
             # Indexed samples are drawn uniformly, so average each supervised
             # suffix independently instead of shrinking late-index gradients.
-            normalize_by_supervised_count_per_sample=self.use_action_index_condition,
+            normalize_by_supervised_count_per_sample=(getattr(self.config, "tactile_rtc", False)),
         )
 
-        return {"loss": loss}
+        result = {"loss": loss}
+        if getattr(self.config, "tactile_rtc", False):
+            # Detached diagnostics keep the optimized objective unchanged.
+            metric_weights = action_masks.float() * action_loss_weights
+            for name, slots in (("robot_mse", slice(None, -2)), ("contact_mse", slice(-2, None))):
+                weights = metric_weights[..., slots].detach()
+                errors = loss_per_element[..., slots].detach()
+                result[name] = ((errors * weights).sum(dim=(1, 2)) / (weights > 0).sum(dim=(1, 2)).clamp_min(1)).mean()
+        return result
 
     @torch.no_grad()
     def sample_actions(
@@ -961,110 +849,112 @@ class FTP1Pytorch(nn.Module):
         vlm_cache: FTP1VLMCache | None = None,
         return_vlm_cache: bool = False,
         rtc_prefix_actions: Tensor | None = None,
-        rtc_frozen_future_steps: int = DAIMON_RTC_FROZEN_FUTURE_STEPS,
-    ) -> Tensor | tuple[Tensor, FTP1VLMCache]:
+        flow_cache: FTP1FlowCache | None = None,
+        return_flow_cache: bool = False,
+        rtc_prefix_mask: Tensor | None = None,
+    ) -> Tensor | tuple[Tensor, FTP1VLMCache | FTP1FlowCache]:
         """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
         if isinstance(num_steps, bool) or not isinstance(num_steps, int) or num_steps < 1:
             raise ValueError(f"num_steps must be a positive integer, got {num_steps!r}")
+        # The committed boundary belongs to this update, not the cached
+        # chunk-start observation replaced below. Mask-only updates can express
+        # an observed delay, while an accompanying index must agree with it.
+        observation_prefix_mask = getattr(observation, "rtc_prefix_mask", None)
+        if rtc_prefix_mask is None:
+            rtc_prefix_mask = observation_prefix_mask
+        if getattr(self.config, "tactile_rtc", False) and observation.index is not None:
+            indexed_prefix = build_rtc_prefix_mask(
+                observation.index,
+                action_horizon=self.config.action_horizon,
+                frozen_future_steps=getattr(self.config, "tactile_rtc_prefix_steps", 3),
+            ).squeeze(-1)
+            for supplied_mask in (observation_prefix_mask, rtc_prefix_mask):
+                if supplied_mask is not None and not torch.equal(
+                    supplied_mask.to(device=indexed_prefix.device, dtype=torch.bool), indexed_prefix
+                ):
+                    raise ValueError("rtc_prefix_mask must match index and tactile_rtc_prefix_steps")
+            rtc_prefix_mask = indexed_prefix
+        if flow_cache is not None and rtc_prefix_actions is None:
+            rtc_prefix_actions = observation.actions
+
+        split_step = None
+        if flow_cache is not None and return_flow_cache:
+            raise ValueError("The split cache is created once at the chunk start")
+        late_tactile = getattr(self.config, "tactile_rtc_late_fusion", False)
+        if return_flow_cache or flow_cache is not None or late_tactile:
+            if not getattr(self.config, "tactile_rtc", False):
+                raise ValueError("Flow caching requires model.tactile_rtc=True")
+            if (return_flow_cache or flow_cache is not None) and (
+                return_vlm_cache or (vlm_cache is not None and flow_cache is not None)
+            ):
+                raise ValueError("Use the flow cache as the only cache source")
+            split_time = float(self.config.tactile_rtc_split_time)
+            split_step = round((1 - split_time) * num_steps)
+            if not 0 < split_step < num_steps or not math.isclose(
+                1 - split_step / num_steps,
+                split_time,
+                abs_tol=1e-6,
+            ):
+                raise ValueError("num_steps must place an Euler boundary at tactile_rtc_split_time")
+        if flow_cache is not None:
+            if flow_cache.num_steps != num_steps or flow_cache.split_time != split_time:
+                raise ValueError("Flow cache integration settings do not match this request")
+            # State, RGB, prompt, action layout, and their normalization stay
+            # bound to the original chunk. Only tactile observations are fresh.
+            fresh = observation
+            observation = replace(
+                flow_cache.observation,
+                tactiles=fresh.tactiles,
+                tactile_function_areas=fresh.tactile_function_areas,
+                tactile_sensors=fresh.tactile_sensors,
+            )
+            noise = flow_cache.x_split.clone()
+            vlm_cache = flow_cache.vlm_cache
+            if rtc_prefix_mask is not None and rtc_prefix_actions is not None:
+                if rtc_prefix_actions.shape != noise.shape or rtc_prefix_mask.shape != noise.shape[:2]:
+                    raise ValueError("RTC action prefix/mask must match the fixed action chunk")
+                if rtc_prefix_mask.to(dtype=torch.bool).all():
+                    self._validate_vlm_cache(vlm_cache, observation.state.shape[0], device)
+                    return zero_invalid_action_dims(
+                        rtc_prefix_actions.to(device=device, dtype=noise.dtype).clone(), observation.action_masks
+                    )
+        if rtc_prefix_mask is not None and torch.any(rtc_prefix_mask) and rtc_prefix_actions is None:
+            raise ValueError("A committed RTC prefix mask requires the corresponding executed actions")
 
         bsize = observation.state.shape[0]
         if noise is None:
             actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
             noise = self.sample_noise(actions_shape, device)
 
-        (
-            images,
-            img_masks,
-            lang_tokens,
-            lang_masks,
-            state,
-            state_masks,
-            chunk_start_state,
-            chunk_start_state_masks,
-            tactiles,
-            tactile_function_areas,
-            tactile_sensors,
-            domain_names,
-            action_masks,
-            action_loss_weights,
-            action_index,
-        ) = self._preprocess_observation(observation, train=False)
+        prepared = self._preprocess_observation(observation, train=False)
+        images = list(prepared.images.values())
+        img_masks = list(prepared.image_masks.values())
+        lang_tokens, lang_masks = prepared.tokenized_prompt, prepared.tokenized_prompt_mask
+        state, state_masks = prepared.state, prepared.state_masks
+        tactiles = prepared.tactiles
+        tactile_function_areas, tactile_sensors = prepared.tactile_function_areas, prepared.tactile_sensors
+        action_masks, action_loss_weights = prepared.action_masks, prepared.action_loss_weights
         _ = action_loss_weights
-        action_index_emb, state_index_emb, tactile_index_emb = self._embed_action_index(
-            action_index,
-            bsize,
-            device,
-        )
-        action_token_masks = None
-        if self.use_action_index_condition:
-            action_token_masks = build_indexed_action_token_mask(
-                action_index,
-                action_horizon=self.config.action_horizon,
-                action_masks=action_masks,
-            )
-            normalized_action_index = torch.as_tensor(action_index, dtype=torch.long, device=device).reshape(-1)
-            if torch.any(normalized_action_index > 0) and rtc_prefix_actions is None:
-                raise ValueError("Indexed continuation requires rtc_prefix_actions")
 
-        rtc_preserved_mask = None
         rtc_clean_prefix_mask = None
-        if rtc_prefix_actions is not None:
-            if action_index is None:
-                raise ValueError("RTC prefix actions require action_index")
+        if rtc_prefix_actions is not None and rtc_prefix_mask is not None:
             rtc_prefix_actions = rtc_prefix_actions.to(device=device, dtype=noise.dtype)
-            if rtc_prefix_actions.shape != noise.shape:
-                raise ValueError(
-                    f"rtc_prefix_actions shape mismatch: got {rtc_prefix_actions.shape}, expected {noise.shape}"
-                )
-            rtc_preserved_mask = build_rtc_preserved_output_mask(
-                action_index,
-                action_horizon=self.config.action_horizon,
-                frozen_future_steps=rtc_frozen_future_steps,
-                action_masks=action_masks,
-            ).to(device=device)
-            rtc_clean_prefix_mask = build_rtc_clean_prefix_mask(
-                action_index,
-                action_horizon=self.config.action_horizon,
-                frozen_future_steps=rtc_frozen_future_steps,
-                action_masks=action_masks,
-            ).to(device=device)
-            if not torch.any(rtc_clean_prefix_mask):
-                raise ValueError("RTC prefix actions require a positive action_index")
+            if rtc_prefix_actions.shape != noise.shape or rtc_prefix_mask.shape != noise.shape[:2]:
+                raise ValueError("RTC action prefix/mask must match the fixed action chunk")
+            rtc_clean_prefix_mask = rtc_prefix_mask.to(device=device, dtype=torch.bool)[..., None]
+            if action_masks is not None:
+                rtc_clean_prefix_mask = rtc_clean_prefix_mask & action_masks.bool()
 
-        # get tactile embeddings + masks
-        if self.config.use_tactile_input:
-            tactile_embs, tactile_pad_masks = self.embed_tactile(
-                tactiles, tactile_function_areas, tactile_sensors, tactile_index_emb
-            )
-        else:
-            tactile_embs, tactile_pad_masks = None, None
-        if self.config.use_tactile_input and tactile_embs is None:
-            raise ValueError(
-                "self.config.use_tactile_input=True, requires valid tactile inputs, but tactile embeddings are None."
-            )
-        tactile_pack = (tactile_embs, tactile_pad_masks) if tactile_pad_masks is not None else None
-        cached_static_suffix_pad_masks = None
+        # Touch is encoded once, only when the first tactile-enabled step starts.
+        # All subsequent update requests already start at the cached split.
+        tactile_pack = None
 
-        chunk_start_state_embs_pack = None
         if self.state_input_mode != "none":
-            current_position_id = 1 if self.use_action_index_condition else None
             state_embs_raw, state_embs, state_pad_masks, state_att_masks = self._encode_state_tokens(
                 state,
                 state_masks,
-                position_id=current_position_id,
             )
-            if state_index_emb is not None:
-                state_embs_raw = state_embs_raw + state_index_emb[:, None, :].to(dtype=state_embs_raw.dtype)
-                state_embs = state_embs_raw * state_pad_masks.unsqueeze(-1).to(dtype=state_embs_raw.dtype)
             state_embs_pack = (state_embs_raw, state_embs, state_pad_masks, state_att_masks)
-            if self.use_action_index_condition:
-                if chunk_start_state is None:
-                    raise ValueError("chunk_start_state is required when use_action_index_condition=True")
-                chunk_start_state_embs_pack = self._encode_state_tokens(
-                    chunk_start_state,
-                    chunk_start_state_masks,
-                    position_id=0,
-                )
         else:
             state_embs_pack = None
         if vlm_cache is not None and self.state_input_mode == "vl_expert":
@@ -1083,13 +973,9 @@ class FTP1Pytorch(nn.Module):
             prefix_embs = None
             prefix_pad_masks = vlm_cache.prefix_pad_masks
             prefix_att_masks = None
-        past_key_values = None
         attn_impl = self._resolve_attn_implementation(for_inference=True)
         self.paligemma_with_expert.paligemma.language_model.config._attn_implementation = attn_impl  # noqa: SLF001
         self.paligemma_with_expert.gemma_expert.model.config._attn_implementation = attn_impl  # noqa: SLF001
-        if self.use_tactile_expert_branch and tactile_embs is not None:
-            assert self.paligemma_with_expert.gemma_tactile_expert is not None
-            self.paligemma_with_expert.gemma_tactile_expert.model.config._attn_implementation = attn_impl  # noqa: SLF001
 
         if vlm_cache is None:
             prefix_layout = build_prefix_attention_layout(prefix_pad_masks, prefix_att_masks)
@@ -1101,9 +987,7 @@ class FTP1Pytorch(nn.Module):
                 attention_mask=prefix_att_2d_masks_4d,
                 position_ids=prefix_layout.position_ids,
                 past_key_values=None,
-                inputs_embeds=[prefix_embs, None, None]
-                if self.use_tactile_expert_branch
-                else [prefix_embs, None],
+                inputs_embeds=[prefix_embs, None, None] if self.use_tactile_expert_branch else [prefix_embs, None],
                 use_cache=True,
             )
             prefix_position_ids = prefix_layout.position_ids
@@ -1111,53 +995,58 @@ class FTP1Pytorch(nn.Module):
             vlm_past_key_values = vlm_cache.past_key_values
             prefix_position_ids = vlm_cache.prefix_position_ids
 
-        if self.use_tactile_expert_branch and tactile_embs is not None:
-            tactile_branch_dtype = self._get_tactile_branch_dtype()
-            if tactile_embs.dtype != tactile_branch_dtype:
-                tactile_embs = tactile_embs.to(dtype=tactile_branch_dtype)
-
-            tactile_layout = build_tactile_attention_layout(
-                tactile_pad_masks,
-                position_offset=prefix_position_ids[:, -1:] + 1,
-            )
-
-            # Then cache tactile tokens and merge both caches.
-            tactile_att_2d_masks_4d = self._prepare_attention_masks_4d(
-                tactile_layout.att_2d_masks,
-                dtype=tactile_branch_dtype,
-            )
-            _, tactile_past_key_values = self.paligemma_with_expert.forward(
-                attention_mask=tactile_att_2d_masks_4d,
-                position_ids=tactile_layout.position_ids,
-                past_key_values=None,
-                inputs_embeds=[None, tactile_embs, None],
-                use_cache=True,
-            )
-
-            combined_past_key_values = DynamicCache()
-            num_layers = len(vlm_past_key_values)
-            for layer_idx in range(num_layers):
-                vlm_kv = vlm_past_key_values[layer_idx]
-                tactile_kv = tactile_past_key_values[layer_idx]
-                combined_past_key_values.update(
-                    torch.cat([vlm_kv[0], tactile_kv[0]], dim=2),
-                    torch.cat([vlm_kv[1], tactile_kv[1]], dim=2),
-                    layer_idx,
-                )
-            past_key_values = combined_past_key_values
-        else:
-            past_key_values = vlm_past_key_values
+        past_key_values = vlm_past_key_values
+        tactile_prepared = False
 
         x_t = zero_invalid_action_dims(noise, action_masks)
         if rtc_clean_prefix_mask is not None:
             x_t = apply_rtc_clean_constraint(x_t, rtc_prefix_actions, rtc_clean_prefix_mask)
-        if action_token_masks is not None:
-            x_t = x_t * action_token_masks[:, :, None].to(dtype=x_t.dtype)
-        for step in range(num_steps):
+        x_split = None
+        for step in range(split_step if flow_cache is not None else 0, num_steps):
+            if return_flow_cache and step == split_step:
+                x_split = x_t.detach().clone()
+            if (
+                self.config.use_tactile_input
+                and not tactile_prepared
+                and (not late_tactile or step >= split_step)
+            ):
+                tactile_embs, tactile_pad_masks = self.embed_tactile(
+                    tactiles, tactile_function_areas, tactile_sensors
+                )
+                if tactile_embs is None:
+                    raise ValueError("Tactile-enabled flow steps require valid tactile inputs and metadata")
+                tactile_pack = (tactile_embs, tactile_pad_masks)
+                if self.use_tactile_expert_branch:
+                    tactile_model = self.paligemma_with_expert.gemma_tactile_expert.model
+                    tactile_model.config._attn_implementation = attn_impl  # noqa: SLF001
+                    tactile_branch_dtype = self._get_tactile_branch_dtype()
+                    tactile_embs = tactile_embs.to(dtype=tactile_branch_dtype)
+                    tactile_layout = build_tactile_attention_layout(
+                        tactile_pad_masks, position_offset=prefix_position_ids[:, -1:] + 1
+                    )
+                    _, tactile_past_key_values = self.paligemma_with_expert.forward(
+                        attention_mask=self._prepare_attention_masks_4d(
+                            tactile_layout.att_2d_masks, dtype=tactile_branch_dtype
+                        ),
+                        position_ids=tactile_layout.position_ids,
+                        past_key_values=None,
+                        inputs_embeds=[None, tactile_embs, None],
+                        use_cache=True,
+                    )
+                    past_key_values = DynamicCache()
+                    for layer_idx in range(len(vlm_past_key_values)):
+                        vlm_kv = vlm_past_key_values[layer_idx]
+                        tactile_kv = tactile_past_key_values[layer_idx]
+                        past_key_values.update(
+                            torch.cat([vlm_kv[0], tactile_kv[0]], dim=2),
+                            torch.cat([vlm_kv[1], tactile_kv[1]], dim=2),
+                            layer_idx,
+                        )
+                tactile_prepared = True
             time = torch.tensor((num_steps - step) / num_steps, dtype=torch.float32, device=device)
             next_time = torch.tensor((num_steps - step - 1) / num_steps, dtype=torch.float32, device=device)
             dt = next_time - time
-            if action_token_masks is None:
+            if rtc_clean_prefix_mask is None:
                 expanded_time = time.expand(bsize)
             else:
                 expanded_time = build_per_action_flow_time(
@@ -1165,7 +1054,6 @@ class FTP1Pytorch(nn.Module):
                     batch_size=bsize,
                     action_horizon=self.config.action_horizon,
                     clean_prefix_mask=rtc_clean_prefix_mask,
-                    action_token_masks=action_token_masks,
                 )
 
             v_t = self.denoise_step(
@@ -1176,26 +1064,26 @@ class FTP1Pytorch(nn.Module):
                 prefix_embs=prefix_embs,
                 tactile_pack=tactile_pack,
                 state_embs_pack=state_embs_pack,
-                chunk_start_state_embs_pack=chunk_start_state_embs_pack,
-                cached_static_suffix_pad_masks=cached_static_suffix_pad_masks,
                 attn_implementation=attn_impl,
-                action_index_emb=action_index_emb,
-                action_token_masks=action_token_masks,
             )
 
-            # Euler step. Training-time RTC keeps only the still-to-be-executed
-            # committed window clean; already-executed tokens are attention-masked.
+            # Keep the conditioned RTC actions clean after every Euler step.
             x_t = x_t + dt * v_t
             if rtc_clean_prefix_mask is not None:
                 x_t = apply_rtc_clean_constraint(x_t, rtc_prefix_actions, rtc_clean_prefix_mask)
-            if action_token_masks is not None:
-                x_t = x_t * action_token_masks[:, :, None].to(dtype=x_t.dtype)
             x_t = zero_invalid_action_dims(x_t, action_masks)
-        if rtc_preserved_mask is not None:
-            # Preserve the historical prefix in the returned fixed 30-step
-            # tensor without exposing already-executed tokens to the model.
-            x_t = torch.where(rtc_preserved_mask, rtc_prefix_actions, x_t)
-            x_t = zero_invalid_action_dims(x_t, action_masks)
+        if return_flow_cache:
+            if x_split is None:
+                raise RuntimeError("The flow split boundary was not reached")
+            saved_vlm = FTP1VLMCache(
+                past_key_values=vlm_past_key_values,
+                prefix_pad_masks=prefix_pad_masks.detach().clone(),
+                prefix_position_ids=prefix_position_ids.detach().clone(),
+                model_id=id(self),
+            )
+            return x_t, FTP1FlowCache(
+                saved_vlm, x_split, _snapshot_flow_observation(observation), split_time, num_steps
+            )
         if not return_vlm_cache:
             return x_t
         return x_t, FTP1VLMCache(
@@ -1214,44 +1102,24 @@ class FTP1Pytorch(nn.Module):
         prefix_embs=None,
         tactile_pack=None,
         state_embs_pack=None,
-        chunk_start_state_embs_pack=None,
-        cached_static_suffix_pad_masks=None,
         attn_implementation: str | None = None,
-        action_index_emb: Tensor | None = None,
-        action_token_masks: Tensor | None = None,
     ):
         """Apply one denoising step of the noise `x_t` at a given timestep."""
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(
             x_t,
             timestep,
-            action_index_emb,
-            action_token_masks,
         )
-        use_cached_static_suffix = False
 
         if state_embs_pack is not None:
             state_embs_raw, state_embs, state_pad_masks, state_att_masks = state_embs_pack
         if self.state_input_mode == "action_expert":
             assert state_embs_pack is not None
-            if not use_cached_static_suffix:
-                suffix_embs = torch.cat([state_embs, suffix_embs], dim=1)
-                suffix_pad_masks = torch.cat([state_pad_masks, suffix_pad_masks], dim=1)
-                suffix_att_masks = torch.cat([state_att_masks, suffix_att_masks], dim=1)
-                if chunk_start_state_embs_pack is not None:
-                    _, chunk_start_embs, chunk_start_pad_masks, chunk_start_att_masks = (
-                        chunk_start_state_embs_pack
-                    )
-                    suffix_embs = torch.cat([chunk_start_embs, suffix_embs], dim=1)
-                    suffix_pad_masks = torch.cat([chunk_start_pad_masks, suffix_pad_masks], dim=1)
-                    suffix_att_masks = torch.cat([chunk_start_att_masks, suffix_att_masks], dim=1)
+            suffix_embs = torch.cat([state_embs, suffix_embs], dim=1)
+            suffix_pad_masks = torch.cat([state_pad_masks, suffix_pad_masks], dim=1)
+            suffix_att_masks = torch.cat([state_att_masks, suffix_att_masks], dim=1)
         elif self.state_input_mode == "adarms":
             assert state_embs_pack is not None
             adarms_cond = self._build_adarms_cond_from_state(state_embs_raw, adarms_cond)
-            if chunk_start_state_embs_pack is not None:
-                _, chunk_start_embs, chunk_start_pad_masks, chunk_start_att_masks = chunk_start_state_embs_pack
-                suffix_embs = torch.cat([chunk_start_embs, suffix_embs], dim=1)
-                suffix_pad_masks = torch.cat([chunk_start_pad_masks, suffix_pad_masks], dim=1)
-                suffix_att_masks = torch.cat([chunk_start_att_masks, suffix_att_masks], dim=1)
         else:
             pass
 
@@ -1278,34 +1146,21 @@ class FTP1Pytorch(nn.Module):
             )
             self.paligemma_with_expert.gemma_expert.model.config._attn_implementation = attn_impl  # noqa: SLF001
 
-            if tactile_pad_masks is not None:
-                outputs_embeds, _ = self.paligemma_with_expert.forward(
-                    attention_mask=full_att_2d_masks_4d,
-                    position_ids=denoise_layout.position_ids,
-                    past_key_values=past_key_values,
-                    inputs_embeds=[None, None, suffix_embs],
-                    use_cache=False,
-                    adarms_cond=[None, None, adarms_cond],
-                    adarms_active_tail_tokens=[None, None, action_active_tail_tokens],
-                )
-                action_out = outputs_embeds[2]
-            else:
-                outputs_embeds, _ = self.paligemma_with_expert.forward(
-                    attention_mask=full_att_2d_masks_4d,
-                    position_ids=denoise_layout.position_ids,
-                    past_key_values=past_key_values,
-                    inputs_embeds=[None, suffix_embs],
-                    use_cache=False,
-                    adarms_cond=[None, adarms_cond],
-                    adarms_active_tail_tokens=[None, action_active_tail_tokens],
-                )
-                action_out = outputs_embeds[1]
+            outputs_embeds, _ = self.paligemma_with_expert.forward(
+                attention_mask=full_att_2d_masks_4d,
+                position_ids=denoise_layout.position_ids,
+                past_key_values=past_key_values,
+                inputs_embeds=[None, None, suffix_embs],
+                use_cache=False,
+                adarms_cond=[None, None, adarms_cond],
+                adarms_active_tail_tokens=[None, None, action_active_tail_tokens],
+            )
+            action_out = outputs_embeds[2]
         else:
             denoise_layout = build_action_denoise_layout(
                 prefix_pad_masks,
                 suffix_pad_masks,
                 suffix_att_masks,
-                cached_static_suffix_pad_masks=cached_static_suffix_pad_masks if use_cached_static_suffix else None,
             )
             full_att_2d_masks_4d = self._prepare_attention_masks_4d(
                 denoise_layout.att_2d_masks,

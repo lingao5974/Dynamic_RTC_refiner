@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import pytest
 
@@ -10,6 +11,41 @@ from openpi.daimon_action_layout import DAIMON_STATE_COLUMNS
 from openpi.daimon_action_layout import get_daimon_ftp1_layout_indices
 from openpi.daimon_action_layout import get_daimon_prediction_start
 from openpi.dataset_lerobot_daimon import DaimonLeRobotDataset
+from openpi.dataset_lerobot_daimon import _read_video_rgb
+from openpi.dataset_lerobot_daimon import _read_video_rgb_frames_opencv
+
+
+@pytest.fixture
+def encoded_video(tmp_path):
+    path = tmp_path / "frames.mp4"
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 30, (32, 24))
+    assert writer.isOpened()
+    rng = np.random.default_rng(42)
+    for _ in range(48):
+        writer.write(rng.integers(0, 256, (24, 32, 3), dtype=np.uint8))
+    writer.release()
+    return path
+
+
+@pytest.mark.parametrize("indices", [[0], [47], [0, 0, 0, 3, 6, 9], [31, 16, 31, 17], [18, 21, 24, 27, 30, 33]])
+def test_random_access_video_matches_full_decode_with_padding_and_reordering(encoded_video, indices):
+    reference = _read_video_rgb(encoded_video, 16)
+    selected = _read_video_rgb_frames_opencv(encoded_video, np.asarray(indices), image_size=16)
+    np.testing.assert_array_equal(selected, reference[indices])
+
+
+@pytest.mark.parametrize("indices", [[], [-1], [[0, 1]]])
+def test_random_access_video_rejects_invalid_frame_indices(encoded_video, indices):
+    with pytest.raises(ValueError, match="frame indices"):
+        _read_video_rgb_frames_opencv(encoded_video, np.asarray(indices), image_size=16)
+
+
+def test_random_access_video_does_not_substitute_frames_past_end(encoded_video):
+    with pytest.raises(IndexError, match="frame 48"):
+        _read_video_rgb_frames_opencv(encoded_video, np.asarray([45, 48]), image_size=16)
+    # The failed read releases its decoder and does not poison the next sample.
+    selected = _read_video_rgb_frames_opencv(encoded_video, np.asarray([0]), image_size=16)
+    assert selected.shape == (1, 16, 16, 3)
 
 
 def _dataset_without_io() -> DaimonLeRobotDataset:

@@ -16,7 +16,7 @@
                 "--hidden-dim=64",
                 "--prompt-length=6"
             ],
-            "python": "/home/iflytek/anaconda3/envs/ftp/bin/python",
+            "python": "/workspace/mnt/lingao/conda/envs/ftp_policy/bin/python",
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
             "justMyCode": false,
@@ -38,7 +38,7 @@
                 "--hidden-width=1024",
                 "--depth=4"
             ],
-            "python": "/home/iflytek/anaconda3/envs/ftp/bin/python",
+            "python": "/workspace/mnt/lingao/conda/envs/ftp_policy/bin/python",
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
             "justMyCode": false,
@@ -60,7 +60,7 @@
                 "--num-heads=2",
                 "--token-dim=4"
             ],
-            "python": "/home/iflytek/anaconda3/envs/ftp/bin/python",
+            "python": "/workspace/mnt/lingao/conda/envs/ftp_policy/bin/python",
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
             "justMyCode": false,
@@ -70,45 +70,19 @@
             }
         },
         {
-            "name": "Daimon: debug indexed data sampling",
-            "type": "debugpy",
-            "request": "launch",
-            "program": "${workspaceFolder}/scripts/debug_daimon_indexed_sampling.py",
-            "args": [
-                "--data-dir=/home/iflytek/work/tactile_lerobot/lerobot_dataset",
-                "--sample-index=100",
-                "--action-indices=0,5,10,29",
-                "--random-draws=8",
-                "--image-size=224",
-                "--video-backend=lerobot",
-                "--lerobot-video-backend=pyav",
-                "--check-contract"
-            ],
-            "python": "/home/iflytek/anaconda3/envs/ftp/bin/python",
-            "cwd": "${workspaceFolder}",
-            "console": "integratedTerminal",
-            "justMyCode": false,
-            "env": {
-                "PYTHONPATH": "${workspaceFolder}/src:${workspaceFolder}/packages/openpi-client/src:${env:PYTHONPATH}",
-                "PYTHONUNBUFFERED": "1",
-                "JAX_PLATFORMS": "cpu",
-                "XLA_PYTHON_CLIENT_PREALLOCATE": "false"
-            }
-        },
-        {
             "name": "Daimon: compute debug norm stats",
             "type": "debugpy",
             "request": "launch",
             "program": "${workspaceFolder}/scripts/daimon_compute_norm_stats.py",
             "args": [
                 "--repo_id=daimon",
-                "--data_dir=/home/iflytek/work/tactile_lerobot/lerobot_dataset",
+                "--data_dir=/workspace/mnt/lingao/data/sl_tactile/sl_tactile/test_chip",
                 "--assets_base_dir=/tmp/ftp1-vscode-debug/assets",
                 "--image_size=224",
                 "--tactile_history_frames=6",
-                "--tactile_modality=defm",
+                "--tactile_modality=defm_change",
                 "--tactile_sensor_name=daimon",
-                "--daimon_video_backend=lerobot",
+                "--daimon_video_backend=episode_cache",
                 "--lerobot_video_tolerance_s=0.02",
                 "--lerobot_video_backend=pyav",
                 "--action_horizon=30",
@@ -121,9 +95,10 @@
                 "--norm_num_workers=0",
                 "--norm_sample_ratio=0.01",
                 "--norm_image_tactile_mode=image_norm",
-                "--val_ratio=0.001"
+                "--val_ratio=0.001",
+                "--tactile_rtc"
             ],
-            "python": "/home/iflytek/anaconda3/envs/ftp/bin/python",
+            "python": "/workspace/mnt/lingao/conda/envs/ftp_policy/bin/python",
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
             "justMyCode": false,
@@ -146,13 +121,13 @@
                 "--repo_id=daimon",
                 "--checkpoint_base_dir=/tmp/ftp1-vscode-debug/checkpoints",
                 "--assets_base_dir=/tmp/ftp1-vscode-debug/assets",
-                "--data_dir=/home/iflytek/work/tactile_lerobot/lerobot_dataset",
+                "--data_dir=/workspace/mnt/lingao/data/sl_tactile/sl_tactile/test_chip",
                 "--image_size=224",
                 "--tactile_history_frames=6",
-                "--tactile_modality=defm",
+                "--tactile_modality=defm_change",
                 "--tactile_sensor_name=daimon",
                 "--max-episode-cache-size=2",
-                "--daimon-video-backend=lerobot",
+                "--daimon-video-backend=episode_cache",
                 "--lerobot-video-tolerance-s=0.02",
                 "--lerobot-video-backend=pyav",
                 "--batch_size=1",
@@ -178,7 +153,8 @@
                 "--model.use_tactile_input",
                 "--model.tactile_temporal_fusion",
                 "--model.tactile_history_frames=6",
-                "--model.use_action_index_condition",
+                "--model.tactile_rtc",
+                "--model.tactile_rtc_prefix_steps=3",
                 "--model.tactile_tokenizer_config.no_load_t3_pretrained_checkpoint",
                 "--model.tactile_tokenizer_config.no_frozen_shared_chunk",
                 "--proprioception_pose_rep=relative",
@@ -203,7 +179,7 @@
                 "--overwrite",
                 "--freeze_vlm_branch"
             ],
-            "python": "/home/iflytek/anaconda3/envs/ftp/bin/python",
+            "python": "/workspace/mnt/lingao/conda/envs/ftp_policy/bin/python",
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
             "justMyCode": false,
@@ -243,7 +219,8 @@
                 "PYTHONUNBUFFERED": "1",
                 "JAX_PLATFORMS": "cpu",
                 "XLA_PYTHON_CLIENT_PREALLOCATE": "false"
-            }
+            },
+            "python": "/workspace/mnt/lingao/conda/envs/ftp_policy/bin/python"
         },
         {
             "name": "Daimon: debug tactile MEM (real data)",
@@ -257,7 +234,7 @@
                 "--assets-base-dir=/home/iflytek/work/tactile_lerobot/assets",
                 "--repo-id=daimon",
                 "--sample-index=0",
-                "--action-index=0",
+                "--index=0",
                 "--history=6",
                 "--image-size=224",
                 "--token-dim=64",
@@ -273,7 +250,8 @@
                 "CUDA_VISIBLE_DEVICES": "0",
                 "JAX_PLATFORMS": "cpu",
                 "XLA_PYTHON_CLIENT_PREALLOCATE": "false"
-            }
+            },
+            "python": "/workspace/mnt/lingao/conda/envs/ftp_policy/bin/python"
         }
     ]
 }

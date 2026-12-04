@@ -194,15 +194,6 @@ def preprocess_observation_pytorch(
     else:
         state_masks = observation.state_masks
 
-    chunk_start_state = getattr(observation, "chunk_start_state", None)
-    chunk_start_state_masks = getattr(observation, "chunk_start_state_masks", None)
-    if chunk_start_state is not None and chunk_start_state_masks is None:
-        chunk_start_state_masks = torch.ones(
-            chunk_start_state.shape[:-1],
-            dtype=torch.bool,
-            device=chunk_start_state.device,
-        )
-
     # Create a simple object with the required attributes instead of using the complex Observation class
     class SimpleProcessedObservation:
         def __init__(self, **kwargs):
@@ -214,8 +205,6 @@ def preprocess_observation_pytorch(
         image_masks=out_masks,
         state=observation.state,
         state_masks=state_masks,
-        chunk_start_state=chunk_start_state,
-        chunk_start_state_masks=chunk_start_state_masks,
         tokenized_prompt=observation.tokenized_prompt,
         tokenized_prompt_mask=observation.tokenized_prompt_mask,
         token_ar_mask=observation.token_ar_mask,
@@ -226,5 +215,4 @@ def preprocess_observation_pytorch(
         domain_names=observation.domain_names,
         action_masks=observation.action_masks,
         action_loss_weights=observation.action_loss_weights,
-        action_index=observation.action_index,
     )

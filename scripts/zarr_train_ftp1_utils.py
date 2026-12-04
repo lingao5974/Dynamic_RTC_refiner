@@ -869,6 +869,20 @@ def check_train_config_consistency(
 
         current_model_config_dict = serialize_model_config_for_comparison(current_config.model)
 
+        # Old model configs have no late-fusion field. Changing this schedule is
+        # a new conditioning contract, even when parameter shapes still match.
+        saved_late = saved_model_config_dict.get("tactile_rtc_late_fusion", False)
+        current_late = current_model_config_dict.get("tactile_rtc_late_fusion", False)
+        split_changed = current_late and (
+            saved_model_config_dict.get("tactile_rtc_split_time", 0.4)
+            != current_model_config_dict["tactile_rtc_split_time"]
+        )
+        if saved_late != current_late or split_changed:
+            raise ValueError(
+                "Cannot resume with a different tactile attention schedule. "
+                "Use a new experiment and pytorch_weight_path to initialize model weights."
+            )
+
         # Set default ignore fields for model config
         default_model_ignore_fields = {"tactile_input_config_file"}  # Path is anonymized
         if ignore_model_keys is None:

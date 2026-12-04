@@ -161,7 +161,12 @@ def create_torch_dataset(
     if (hasattr(data_config, "lerobot_data_dir") and data_config.lerobot_data_dir) or getattr(data_config, "data_dirs", []):
         from openpi.dataset_lerobot_daimon import DaimonLeRobotDataset
 
-        train_dataset = DaimonLeRobotDataset(data_config, action_horizon, split="train")
+        dataset_cls = DaimonLeRobotDataset
+        if getattr(data_config, "tactile_rtc", False):
+            from openpi.dataset_daimon_tactile_rtc import DaimonTactileRTCDataset
+
+            dataset_cls = DaimonTactileRTCDataset
+        train_dataset = dataset_cls(data_config, action_horizon, split="train")
         if sample_ratio < 1.0:
             print(f"Training Dataset sample ratio: {sample_ratio}")
             train_dataset.set_sample_ratio(sample_ratio)
@@ -436,6 +441,11 @@ def _create_torch_data_loader(train_dataset: Dataset,
     # transforms; reusing it on rank 0 of every node would duplicate stochastic
     # action-index choices across nodes.
     loader_seed = seed + rank
+    if batch_sampler is None and shuffle and hasattr(base_dataset, "episode_infos"):
+        logging.info(
+            "Cross-episode frame shuffle for %s: %d episodes; local_batch_size=%d, world_size=%d, rank=%d",
+            type(base_dataset).__name__, len(base_dataset.episode_infos), local_batch_size, world_size, rank,
+        )
     logging.info("local_batch_size=%d, data_loader_seed=%d (rank=%d)", local_batch_size, loader_seed, rank)
     train_data_loader = TorchDataLoader(
         train_dataset,
@@ -666,6 +676,11 @@ class TorchDataLoader:
             "worker_init_fn": _worker_init_fn,
             "generator": generator,
         }
+        if framework == "pytorch" and num_workers > 0:
+            timeout_seconds = int(os.environ.get("FTP1_DATALOADER_TIMEOUT_SECONDS", "600"))
+            if timeout_seconds < 0:
+                raise ValueError("FTP1_DATALOADER_TIMEOUT_SECONDS must be non-negative")
+            loader_kwargs["timeout"] = timeout_seconds
         if batch_sampler is None:
             if sampler is None:
                 sampler = (
@@ -926,11 +941,16 @@ def _collate_fn(items):
 
 
 def _worker_init_fn(worker_id: int) -> None:
-    """Tell JAX inside the worker process not to preallocate the GPU memory."""
+    """Disable worker GPU preallocation and OpenCV's per-worker thread pools."""
     # NOTE: This is called after jax is imported inside the worker process. This
     # means that this approach will not work for selecting the backend.
     os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
     os.environ["XLA_PYTHON_CLIENT_ALLOCATOR"] = "platform"
+    # Workers are spawned, so OpenCV's parent-process setting is not inherited.
+    # Parallelize at the worker level rather than creating a resize pool per worker.
+    import cv2
+
+    cv2.setNumThreads(1)
 
 
 class RLDSDataLoader:

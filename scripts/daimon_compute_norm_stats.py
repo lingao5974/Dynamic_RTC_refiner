@@ -8,7 +8,9 @@ from types import SimpleNamespace
 import numpy as np
 
 from openpi.daimon_action_layout import DAIMON_ACTION_LAYOUT_VERSION
+from openpi.daimon_action_layout import DAIMON_TACTILE_RTC_LAYOUT_VERSION
 from openpi.dataset_lerobot_daimon import DaimonLeRobotDataset
+from openpi.dataset_daimon_tactile_rtc import DaimonTactileRTCDataset
 
 
 def _jsonable(value):
@@ -110,8 +112,11 @@ def main() -> None:
     parser.add_argument("--image_size", type=int, default=224)
     parser.add_argument("--tactile_history_frames", type=int, default=6)
     parser.add_argument("--tactile_modality", default="defm")
+    parser.add_argument("--tactile_rtc", action="store_true")
+    parser.add_argument("--rtc_max_delay", type=int, default=3)
+    parser.add_argument("--prompt", default="")
     parser.add_argument("--tactile_sensor_name", default="daimon")
-    parser.add_argument("--daimon_video_backend", choices=["episode_cache", "lerobot"], default="episode_cache")
+    parser.add_argument("--daimon_video_backend", choices=["episode_cache", "opencv", "lerobot"], default="episode_cache")
     parser.add_argument("--lerobot_video_tolerance_s", type=float, default=0.02)
     parser.add_argument("--lerobot_video_backend", default="")
 
@@ -162,7 +167,9 @@ def main() -> None:
         daimon_video_backend=args.daimon_video_backend,
         lerobot_video_tolerance_s=args.lerobot_video_tolerance_s,
         lerobot_video_backend=args.lerobot_video_backend,
-        prompt="",
+        prompt=args.prompt,
+        tactile_rtc=args.tactile_rtc,
+        rtc_max_delay=args.rtc_max_delay,
         single_arm_action_rep_dim=args.single_arm_action_rep_dim,
         reserved_action_dim=args.reserved_action_dim,
         proprioception_joint_rep=args.proprioception_joint_rep,
@@ -183,7 +190,8 @@ def main() -> None:
     # 3. 读取 camera_f.mp4、camera_l.mp4 作为 30Hz 图像；
     # 4. 读取 sensor_left/right 的 defm.mp4，并取连续 6 个 30Hz 行的 subframe-0 触觉历史；
     # 5. 按 seed 和 val_ratio 切分 train/val episode。
-    train_dataset = DaimonLeRobotDataset(cfg, action_horizon=args.action_horizon, split="train")
+    dataset_cls = DaimonTactileRTCDataset if args.tactile_rtc else DaimonLeRobotDataset
+    train_dataset = dataset_cls(cfg, action_horizon=args.action_horizon, split="train")
     val_dataset = train_dataset.get_val_dataset()
 
     # 保存一些可读的数据规模信息，方便训练前确认 episode 数、帧数和每轮步数是否合理。
@@ -265,7 +273,9 @@ def main() -> None:
         "action_pose_rep": "relative",
         "proprioception_joint_rep": args.proprioception_joint_rep,
         "action_joint_rep": args.action_joint_rep,
-        "daimon_action_layout_version": DAIMON_ACTION_LAYOUT_VERSION,
+        "daimon_action_layout_version": (
+            DAIMON_TACTILE_RTC_LAYOUT_VERSION if args.tactile_rtc else DAIMON_ACTION_LAYOUT_VERSION
+        ),
         "norm_type": args.norm_type,
         "independent_norm_mode": "all",
         "norm_time_dim": args.norm_time_dim,

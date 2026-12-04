@@ -105,9 +105,12 @@ class FTP1ModelConfig(_model.BaseModelConfig):
     # expose only the current-frame tokens to the tactile expert.
     tactile_temporal_fusion: bool = False
     tactile_history_frames: int = 6
-    # Inject a categorical position in the fixed action chunk into action,
-    # state, and tactile features. It never truncates the action chunk.
-    use_action_index_condition: bool = False
+    tactile_rtc: bool = False
+    tactile_rtc_split_time: float = 0.4
+    # New RTC runs expose touch only at/below the cached split. Keep False for
+    # checkpoints predating this field; launchers explicitly enable the new path.
+    tactile_rtc_late_fusion: bool = False
+    tactile_rtc_prefix_steps: int = 3
     disable_history: bool = True
     tactile_input_config_file: str = None   # only for inference. When training, we generate it automatically from dataset.
     tactile_tokenizer_config: FTP1TactileTokenizerConfig = dataclasses.field(
@@ -132,16 +135,21 @@ class FTP1ModelConfig(_model.BaseModelConfig):
             raise ValueError(f"Invalid state input mode: {self.state_input_mode}, should be one of ['adarms', 'vl_expert', 'action_expert', 'none']")
         if self.tactile_temporal_fusion and self.tactile_history_frames != 6:
             raise ValueError("tactile_temporal_fusion requires tactile_history_frames=6")
-        if self.use_action_index_condition:
-            if self.action_horizon != 30:
-                raise ValueError("use_action_index_condition requires action_horizon=30")
-            if not self.use_tactile_input or self.state_input_mode == "none":
-                raise ValueError("use_action_index_condition requires both state and tactile branches")
-            if self.state_input_mode == "vl_expert":
-                raise ValueError(
-                    "use_action_index_condition is incompatible with state_input_mode='vl_expert': "
-                    "indexed replanning reuses the VLM cache while state must be refreshed"
-                )
+        if self.tactile_rtc_late_fusion and not self.tactile_rtc:
+            raise ValueError("tactile_rtc_late_fusion requires tactile_rtc=True")
+        if self.tactile_rtc:
+            if (
+                isinstance(self.tactile_rtc_prefix_steps, bool)
+                or not isinstance(self.tactile_rtc_prefix_steps, int)
+                or self.tactile_rtc_prefix_steps < 0
+            ):
+                raise ValueError("tactile_rtc_prefix_steps must be a non-negative integer")
+            if not self.use_tactile_input or not self.tactile_temporal_fusion:
+                raise ValueError("tactile_rtc requires tactile input and six-frame temporal fusion")
+            if self.state_input_mode not in {"adarms", "action_expert"}:
+                raise ValueError("tactile_rtc requires a cached chunk-start state outside the VLM prefix")
+            if not 0 < self.tactile_rtc_split_time < 1:
+                raise ValueError("tactile_rtc_split_time must be in (0, 1)")
 
     @property
     @override

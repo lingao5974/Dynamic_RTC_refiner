@@ -2,22 +2,7 @@
   "repo_id": "daimon_joint_gripper_relative_no_force_v1",
   "assets_directory": "/workspace/mnt/lingao/model_code/ftp1-policy/assets/ftp1",
   "data_dirs": [
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0629_garbage_bag",
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0707_garbage_bag",
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0708_garbage_bag",
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0711_garbage_bag",
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0728_bag",
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0730_bag",
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0731_bag_1",
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0731_bag_2",
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0805_chips_tang",
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0806_chips_tang",
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0807_chips_tang_1",
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0807_chips_tang_2",
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0819_chips_tang_1",
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0819_chips_tang_2",
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0820_chips_tang_1",
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0820_chips_tang_2"
+    "/workspace/mnt/lingao/data/sl_tactile/sl_tactile_box/1023_test_chip"
   ],
   "normalization_config": {
     "norm_time_dim": false,
@@ -35,16 +20,16 @@
       {
         "domain_name": "daimon",
         "tasks": 1,
-        "trajectories": 8954,
-        "frames": 2260826,
-        "steps_per_epoch": 282604
+        "trajectories": 2988,
+        "frames": 744386,
+        "steps_per_epoch": 93049
       }
     ],
     "total": {
       "tasks": 1,
-      "trajectories": 8954,
-      "frames": 2260826,
-      "steps_per_epoch": 282604
+      "trajectories": 2988,
+      "frames": 744386,
+      "steps_per_epoch": 93049
     }
   },
   "val_split": {
@@ -54,43 +39,28 @@
       {
         "domain_name": "daimon",
         "tasks": 1,
-        "trajectories": 9,
-        "frames": 2379,
-        "steps_per_epoch": 298
+        "trajectories": 3,
+        "frames": 753,
+        "steps_per_epoch": 95
       }
     ],
     "total": {
       "tasks": 1,
-      "trajectories": 9,
-      "frames": 2379,
-      "steps_per_epoch": 298
+      "trajectories": 3,
+      "frames": 753,
+      "steps_per_epoch": 95
     }
   },
   "action_group_frequency_stats": {
     "split": "train",
     "sample_ratio": 1.0,
-    "sample_count": 2260826,
+    "sample_count": 744386,
     "counting_method": "single_domain_group_presence",
     "repo_id": "daimon_joint_gripper_relative_no_force_v1",
     "dataset_config_path": "",
-    "dataset_config_sha1": "027afe9cbe9bfe1221dfec46e1fe18d0591cd38c",
+    "dataset_config_sha1": "5a4ffb496e8666d9f96ec4f9185f6e87dec2af7f",
     "dataset_dirs": [
-      "/workspace/mnt/lingao/sl_tactile_lerobot/0629_garbage_bag",
-      "/workspace/mnt/lingao/sl_tactile_lerobot/0707_garbage_bag",
-      "/workspace/mnt/lingao/sl_tactile_lerobot/0708_garbage_bag",
-      "/workspace/mnt/lingao/sl_tactile_lerobot/0711_garbage_bag",
-      "/workspace/mnt/lingao/sl_tactile_lerobot/0728_bag",
-      "/workspace/mnt/lingao/sl_tactile_lerobot/0730_bag",
-      "/workspace/mnt/lingao/sl_tactile_lerobot/0731_bag_1",
-      "/workspace/mnt/lingao/sl_tactile_lerobot/0731_bag_2",
-      "/workspace/mnt/lingao/sl_tactile_lerobot/0805_chips_tang",
-      "/workspace/mnt/lingao/sl_tactile_lerobot/0806_chips_tang",
-      "/workspace/mnt/lingao/sl_tactile_lerobot/0807_chips_tang_1",
-      "/workspace/mnt/lingao/sl_tactile_lerobot/0807_chips_tang_2",
-      "/workspace/mnt/lingao/sl_tactile_lerobot/0819_chips_tang_1",
-      "/workspace/mnt/lingao/sl_tactile_lerobot/0819_chips_tang_2",
-      "/workspace/mnt/lingao/sl_tactile_lerobot/0820_chips_tang_1",
-      "/workspace/mnt/lingao/sl_tactile_lerobot/0820_chips_tang_2"
+      "/workspace/mnt/lingao/data/sl_tactile/sl_tactile_box/1023_test_chip"
     ],
     "single_arm_action_rep_dim": 48,
     "arm_joints_dim": 7,
@@ -115,8 +85,8 @@
       "right-hand-joints": 0,
       "left-wrist-pos": 0,
       "left-wrist-rot": 0,
-      "left-arm-joints": 2260826,
-      "left-hand-joints": 2260826,
+      "left-arm-joints": 744386,
+      "left-hand-joints": 744386,
       "head-track-pos": 0,
       "head-track-rot": 0,
       "supplementary-joints": 0
@@ -136,7 +106,7 @@
     },
     "domain_statistics": {
       "daimon": {
-        "sample_count": 2260826,
+        "sample_count": 744386,
         "group_present_count": {
           "right-wrist-pos": 0,
           "right-wrist-rot": 0,
@@ -144,8 +114,8 @@
           "right-hand-joints": 0,
           "left-wrist-pos": 0,
           "left-wrist-rot": 0,
-          "left-arm-joints": 2260826,
-          "left-hand-joints": 2260826,
+          "left-arm-joints": 744386,
+          "left-hand-joints": 744386,
           "head-track-pos": 0,
           "head-track-rot": 0,
           "supplementary-joints": 0

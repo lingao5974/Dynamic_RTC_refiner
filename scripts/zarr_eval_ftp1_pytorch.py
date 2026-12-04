@@ -40,7 +40,6 @@ from scripts.zarr_train_ftp1_validation_func import (
     aggregate_validation_metrics,
     combine_validation_action_masks,
     compute_validation_metrics,
-    get_rtc_validation_prefix,
 )
 
 
@@ -270,12 +269,12 @@ def eval_loop(checkpoint_dir: pathlib.Path, config: _config.TrainConfig | None =
                 val_idx += 1
                 val_observation = move_to_device(val_observation, device)
                 gt_actions = val_actions.to(device=device, dtype=torch.float32)
-                rtc_prefix_actions = get_rtc_validation_prefix(val_observation.action_index, gt_actions)
-                sample_actions = model.sample_actions(
-                    device,
-                    val_observation,
-                    rtc_prefix_actions=rtc_prefix_actions,
-                )
+                if getattr(model.config, "tactile_rtc", False):
+                    from scripts.zarr_train_ftp1_validation_func import sample_tactile_rtc_validation
+
+                    sample_actions = sample_tactile_rtc_validation(model, device, val_observation, gt_actions)
+                else:
+                    sample_actions = model.sample_actions(device, val_observation)
                 action_masks = combine_validation_action_masks(
                     val_observation.action_masks,
                     val_observation.action_loss_weights,

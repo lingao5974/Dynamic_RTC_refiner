@@ -5,6 +5,7 @@ import torch
 from torch import nn
 from transformers import GemmaForCausalLM
 from transformers import PaliGemmaForConditionalGeneration
+from transformers.integrations.sdpa_attention import sdpa_attention_forward
 from transformers.models.auto import CONFIG_MAPPING
 from transformers.models.gemma import modeling_gemma
 
@@ -174,13 +175,9 @@ class FTP1PaliGemmaWithExpertModel(nn.Module):
         key_states: torch.Tensor,
         position_ids: torch.LongTensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        dummy_tensor = torch.zeros(
-            query_states.shape[0],
-            query_states.shape[2],
-            query_states.shape[-1],
-            device=query_states.device,
-            dtype=query_states.dtype,
-        )
+        # RoPE only needs the input device/dtype; avoid allocating a dummy buffer
+        # for every expert at every layer.
+        dummy_tensor = query_states[:, 0]
         cos, sin = self.paligemma.model.language_model.rotary_emb(dummy_tensor, position_ids)
         return modeling_gemma.apply_rotary_pos_emb(
             query_states,
@@ -198,6 +195,20 @@ class FTP1PaliGemmaWithExpertModel(nn.Module):
         value_states: torch.Tensor,
         attention_mask: torch.Tensor | None,
     ) -> torch.Tensor:
+        if getattr(layer.self_attn.config, "_attn_implementation", "eager") == "sdpa":
+            # Use the pinned Transformers implementation for GQA repetition,
+            # contiguous inputs and masked fused-kernel compatibility.
+            output, _ = sdpa_attention_forward(
+                layer.self_attn,
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                scaling=layer.self_attn.scaling,
+                dropout=0.0,
+                is_causal=False,
+            )
+            return output.reshape(output.shape[0], output.shape[1], -1)
         att_output, _ = modeling_gemma.eager_attention_forward(
             layer.self_attn,
             query_states,
@@ -217,6 +228,7 @@ class FTP1PaliGemmaWithExpertModel(nn.Module):
         use_cache: bool | None = None,
         adarms_cond: list[torch.Tensor] | None = None,
         adarms_active_tail_tokens: list[int | None] | None = None,
+        tactile_batch_indices: torch.Tensor | None = None,
     ):
         # Handle different numbers of experts based on use_tactile_input
         # Expert order: [vlm, tactile, action] (indices: 0, 1, 2)
@@ -341,16 +353,9 @@ class FTP1PaliGemmaWithExpertModel(nn.Module):
             models = [self.paligemma.language_model, self.gemma_expert.model]
             num_layers = self.paligemma.config.text_config.num_hidden_layers
 
-        # Process all experts together if all are provided
-        # Expert order: [vlm, tactile, action] for three experts, [vlm, action] for two experts
-        if self.use_tactile_input and self.gemma_tactile_expert is not None:
-            all_provided = (
-                inputs_embeds[0] is not None and inputs_embeds[1] is not None and inputs_embeds[2] is not None
-            )
-        else:
-            all_provided = inputs_embeds[0] is not None and inputs_embeds[1] is not None
-
-        if all_provided:
+        # A configured tactile expert can be absent in the early flow stage.
+        # Keep the fixed [VLM, tactile, action] slots even for [VLM, None, action].
+        if sum(value is not None for value in inputs_embeds) >= 2:
             # Check if gradient checkpointing is enabled for any of the models
             use_gradient_checkpointing = (
                 hasattr(self.gemma_expert.model, "gradient_checkpointing")
@@ -358,41 +363,27 @@ class FTP1PaliGemmaWithExpertModel(nn.Module):
                 and self.training
             ) or (hasattr(self, "gradient_checkpointing") and self.gradient_checkpointing and self.training)
 
-            # Force enable gradient checkpointing if we're in training mode and the model supports it
-            if self.training and hasattr(self.gemma_expert.model, "gradient_checkpointing"):
-                if not self.gemma_expert.model.gradient_checkpointing:
-                    print("Forcing gradient checkpointing to be enabled for Gemma expert model")
-                    self.gemma_expert.model.gradient_checkpointing = True
-                use_gradient_checkpointing = True
+            def compact_tactile(index):
+                return index == 1 and tactile_batch_indices is not None
 
-            # Debug gradient checkpointing status
-            if hasattr(self, "_debug_gc_printed") and not self._debug_gc_printed:
-                print(f"Gemma expert model gradient checkpointing: {use_gradient_checkpointing}")
-                print(f"Model training mode: {self.training}")
-                print(
-                    f"Gemma expert model has gradient_checkpointing attr: {hasattr(self.gemma_expert.model, 'gradient_checkpointing')}"
+            def expand_tactile_batch(value):
+                return value.new_zeros((position_ids.shape[0], *value.shape[1:])).index_copy(
+                    0, tactile_batch_indices, value
                 )
-                if hasattr(self.gemma_expert.model, "gradient_checkpointing"):
-                    print(
-                        f"Gemma expert model gradient_checkpointing value: {self.gemma_expert.model.gradient_checkpointing}"
-                    )
-                self._debug_gc_printed = True
 
             # Define the complete layer computation function for gradient checkpointing
             def compute_layer_complete(
                 layer_idx, inputs_embeds, attention_mask, position_ids, adarms_cond, adarms_active_tail_tokens
             ):
-                if self.use_tactile_input and self.gemma_tactile_expert is not None:
-                    models = [self.paligemma.language_model, self.gemma_tactile_expert.model, self.gemma_expert.model]
-                else:
-                    models = [self.paligemma.language_model, self.gemma_expert.model]
-
                 gates = []
                 branch_states = []
                 current_pos = 0
-                for i, hidden_states in enumerate(inputs_embeds):
-                    if hidden_states is None:
+                for i, input_states in enumerate(inputs_embeds):
+                    if input_states is None:
                         continue
+                    hidden_states = (
+                        input_states.index_select(0, tactile_batch_indices) if compact_tactile(i) else input_states
+                    )
                     layer = models[i].layers[layer_idx]
                     normalized_hidden_states, gate = self._call_adarms_norm(
                         layer.input_layernorm,
@@ -408,31 +399,23 @@ class FTP1PaliGemmaWithExpertModel(nn.Module):
                     key_state = layer.self_attn.k_proj(normalized_hidden_states).view(hidden_shape).transpose(1, 2)
                     value_state = layer.self_attn.v_proj(normalized_hidden_states).view(hidden_shape).transpose(1, 2)
                     branch_position_ids = position_ids[:, current_pos : current_pos + normalized_hidden_states.shape[1]]
+                    if compact_tactile(i):
+                        branch_position_ids = branch_position_ids.index_select(0, tactile_batch_indices)
                     query_state, key_state = self._apply_rotary_to_query_and_key(
                         query_state,
                         key_state,
                         branch_position_ids,
                     )
-                    branch_self_attention_mask = (
-                        None
-                        if attention_mask is None
-                        else attention_mask[
-                            :,
-                            :,
-                            current_pos : current_pos + normalized_hidden_states.shape[1],
-                            current_pos : current_pos + normalized_hidden_states.shape[1],
-                        ]
-                    )
+                    if compact_tactile(i):
+                        query_state = expand_tactile_batch(query_state)
+                        key_state = expand_tactile_batch(key_state)
+                        value_state = expand_tactile_batch(value_state)
                     branch_states.append(
                         {
-                            "input_index": i,
                             "layer": layer,
                             "query_states": query_state,
                             "key_states": key_state,
                             "value_states": value_state,
-                            "start_pos": current_pos,
-                            "end_pos": current_pos + normalized_hidden_states.shape[1],
-                            "self_attention_mask": branch_self_attention_mask,
                         }
                     )
                     current_pos += normalized_hidden_states.shape[1]
@@ -452,20 +435,24 @@ class FTP1PaliGemmaWithExpertModel(nn.Module):
                 outputs_embeds = [None] * len(inputs_embeds)  # Initialize with None
                 start_pos = 0
                 gate_idx = 0
-                for i, hidden_states in enumerate(inputs_embeds):
-                    if hidden_states is None:
+                for i, input_states in enumerate(inputs_embeds):
+                    if input_states is None:
                         continue
+                    hidden_states = input_states
                     layer = models[i].layers[layer_idx]
                     end_pos = start_pos + hidden_states.shape[1]
 
                     att_output_slice = att_output[:, start_pos:end_pos]
+                    if compact_tactile(i):
+                        hidden_states = hidden_states.index_select(0, tactile_batch_indices)
+                        att_output_slice = att_output_slice.index_select(0, tactile_batch_indices)
                     if att_output_slice.dtype != layer.self_attn.o_proj.weight.dtype:
                         att_output_slice = att_output_slice.to(layer.self_attn.o_proj.weight.dtype)
                     out_emb = layer.self_attn.o_proj(att_output_slice)
 
                     # first residual
                     out_emb = modeling_gemma._gated_residual(hidden_states, out_emb, gates[gate_idx])  # noqa: SLF001
-                    after_first_residual = out_emb.clone()
+                    after_first_residual = out_emb
                     out_emb, gate = self._call_adarms_norm(
                         layer.post_attention_layernorm,
                         out_emb,
@@ -479,7 +466,7 @@ class FTP1PaliGemmaWithExpertModel(nn.Module):
                     out_emb = layer.mlp(out_emb)
                     # second residual
                     out_emb = modeling_gemma._gated_residual(after_first_residual, out_emb, gate)  # noqa: SLF001
-                    outputs_embeds[i] = out_emb
+                    outputs_embeds[i] = expand_tactile_batch(out_emb) if compact_tactile(i) else out_emb
                     start_pos = end_pos
                     gate_idx += 1
 
@@ -504,24 +491,24 @@ class FTP1PaliGemmaWithExpertModel(nn.Module):
                         layer_idx, inputs_embeds, attention_mask, position_ids, adarms_cond, adarms_active_tail_tokens
                     )
 
-                # First do cross-attention between prefix and suffix, then conduct mlp transformation independently for each expert.
-                # Old code removed - now using compute_layer_complete function above
-
             # final norm
             # Define final norm computation function for gradient checkpointing
             def compute_final_norms(inputs_embeds, adarms_cond, adarms_active_tail_tokens):
                 outputs_embeds = []
-                for i, hidden_states in enumerate(inputs_embeds):
-                    if hidden_states is None:
+                for i, input_states in enumerate(inputs_embeds):
+                    if input_states is None:
                         outputs_embeds.append(None)
                         continue
+                    hidden_states = (
+                        input_states.index_select(0, tactile_batch_indices) if compact_tactile(i) else input_states
+                    )
                     out_emb, _ = self._call_adarms_norm(
                         models[i].norm,
                         hidden_states,
                         adarms_cond[i],
                         adarms_active_tail_tokens[i],
                     )
-                    outputs_embeds.append(out_emb)
+                    outputs_embeds.append(expand_tactile_batch(out_emb) if compact_tactile(i) else out_emb)
                 return outputs_embeds
 
             # Apply gradient checkpointing to final norm if enabled

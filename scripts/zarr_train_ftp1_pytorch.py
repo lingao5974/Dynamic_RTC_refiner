@@ -29,12 +29,14 @@ import tqdm
 from openpi.shared.wandb_compat import wandb
 
 from openpi.daimon_action_layout import DAIMON_ACTION_LAYOUT_VERSION
-from openpi.models_pytorch.ftp1_model_config import FTP1_RESERVED_ACTION_DIM
+from openpi.daimon_action_layout import DAIMON_TACTILE_RTC_LAYOUT_VERSION
 from openpi.models_pytorch.ftp1_model_config import FTP1_SINGLE_ARM_JOINT_DIM
 import openpi.models_pytorch.ftp1_pytorch
 import openpi.training.config as _config
 import openpi.training.data_loader as _data
-from openpi.training.data_loader import _unwrap_dataset
+from scripts.ftp1_training_diagnostics import TrainingStallTrace
+from scripts.ftp1_training_diagnostics import configure_training_diagnostics
+from scripts.ftp1_training_diagnostics import should_broadcast_ftp1_buffers
 from scripts.train_pytorch import cleanup_ddp
 from scripts.train_pytorch import init_logging
 from scripts.train_pytorch import init_wandb
@@ -58,7 +60,6 @@ from scripts.zarr_train_ftp1_validation_func import _build_first_batch_action_cu
 from scripts.zarr_train_ftp1_validation_func import aggregate_validation_metrics_across_ranks
 from scripts.zarr_train_ftp1_validation_func import combine_validation_action_masks
 from scripts.zarr_train_ftp1_validation_func import compute_validation_metrics
-from scripts.zarr_train_ftp1_validation_func import get_rtc_validation_prefix
 
 
 LOADED_PARAM_LR_SCALE = 0.1
@@ -75,10 +76,9 @@ def _get_epoch_progress(global_step: int, steps_per_epoch: int) -> tuple[int, in
     return epoch, step_in_epoch, completed_epoch_progress
 
 
-def _validate_direct_daimon_index_condition(*, uses_lerobot_dataset: bool, model_config) -> None:
-    """Prevent direct Daimon data from silently bypassing indexed suffix training."""
-    if uses_lerobot_dataset and not bool(getattr(model_config, "use_action_index_condition", False)):
-        raise ValueError("Direct Daimon LeRobot training requires model.use_action_index_condition=True")
+def _validate_direct_daimon_training(*, uses_lerobot_dataset: bool, model_config) -> None:
+    if uses_lerobot_dataset and not getattr(model_config, "tactile_rtc", False):
+        raise ValueError("Direct Daimon training requires model.tactile_rtc=True")
 
 
 def _distributed_config_fingerprint(config: _config.TrainConfig) -> str:
@@ -203,7 +203,10 @@ def _prepare_checkpoint_directory(
                 latest_step = _get_latest_resumable_checkpoint_step(exp_checkpoint_dir)
                 if require_daimon_layout:
                     _validate_daimon_initialization_checkpoint_layout(
-                        str(exp_checkpoint_dir / str(latest_step))
+                        str(exp_checkpoint_dir / str(latest_step)),
+                        expected_layout_version=(DAIMON_TACTILE_RTC_LAYOUT_VERSION
+                                                 if getattr(config.model, "tactile_rtc", False)
+                                                 else DAIMON_ACTION_LAYOUT_VERSION),
                     )
                 check_train_config_consistency(config, exp_checkpoint_dir, latest_step, strict=False)
             else:
@@ -259,6 +262,7 @@ def _validate_daimon_initialization_checkpoint_layout(
     checkpoint_path: str | None,
     *,
     allow_layout_migration: bool = False,
+    expected_layout_version: str = DAIMON_ACTION_LAYOUT_VERSION,
 ) -> bool:
     """Validate a Daimon initialization checkpoint and report whether migration is needed.
 
@@ -281,21 +285,21 @@ def _validate_daimon_initialization_checkpoint_layout(
     with snapshot_path.open() as f:
         snapshot = json.load(f)
     saved_version = snapshot.get("daimon_action_layout_version")
-    if saved_version != DAIMON_ACTION_LAYOUT_VERSION:
+    if saved_version != expected_layout_version:
         if allow_layout_migration:
             logging.warning(
                 "Daimon action-layout migration enabled: code=%r, checkpoint=%r, path=%s. "
                 "Only tensors matching by exact name and shape will be reused; all other "
                 "model tensors keep their current initialization. Checkpoint normalization "
                 "and optimizer state will not be loaded.",
-                DAIMON_ACTION_LAYOUT_VERSION,
+                expected_layout_version,
                 saved_version,
                 snapshot_path,
             )
             return True
         raise ValueError(
             "Daimon initialization checkpoint action layout mismatch: "
-            f"code={DAIMON_ACTION_LAYOUT_VERSION!r}, checkpoint={saved_version!r}, path={snapshot_path}. "
+            f"code={expected_layout_version!r}, checkpoint={saved_version!r}, path={snapshot_path}. "
             "Set allow_daimon_layout_migration=True only for a fresh run to reuse exact "
             "name+shape matches while leaving incompatible tensors initialized by the current model."
         )
@@ -536,7 +540,7 @@ def _extract_loss_and_extras(
     return loss, {}
 
 
-def train_loop(config: _config.TrainConfig):
+def train_loop(config: _config.TrainConfig, *, stall_trace=None):
     """FTP1 PyTorch 数据训练主循环。
 
     这里集中处理单卡/DDP、torch.compile、断点恢复、部分权重加载、按 domain 统计日志、
@@ -552,7 +556,7 @@ def train_loop(config: _config.TrainConfig):
     )
     if not (uses_zarr_dataset or uses_lerobot_dataset):
         raise ValueError("FTP1 training requires either dataset_config_path (zarr) or lerobot_data_dir.")
-    _validate_direct_daimon_index_condition(
+    _validate_direct_daimon_training(
         uses_lerobot_dataset=uses_lerobot_dataset,
         model_config=config.model,
     )
@@ -561,6 +565,9 @@ def train_loop(config: _config.TrainConfig):
         daimon_layout_migration = _validate_daimon_initialization_checkpoint_layout(
             config.pytorch_weight_path,
             allow_layout_migration=bool(getattr(config, "allow_daimon_layout_migration", False)),
+            expected_layout_version=(DAIMON_TACTILE_RTC_LAYOUT_VERSION
+                                     if getattr(config.model, "tactile_rtc", False)
+                                     else DAIMON_ACTION_LAYOUT_VERSION),
         )
 
     use_ddp, local_rank, device = setup_ddp()
@@ -851,6 +858,7 @@ def train_loop(config: _config.TrainConfig):
             model,
             device_ids=[device.index] if device.type == "cuda" else None,
             find_unused_parameters=find_unused,
+            broadcast_buffers=should_broadcast_ftp1_buffers(model),
             gradient_as_bucket_view=True,  # Enable for memory efficiency
             static_graph=False,  # Disable since we need Heterogeneous Batching
         )
@@ -1128,9 +1136,12 @@ def train_loop(config: _config.TrainConfig):
 
             # TorchDataLoader.__iter__() is an infinite loop when num_batches=None.
             # Keep rank-synchronous progression by iterating directly and stopping on global_step.
+            batch_wait_started = time.perf_counter()
             for observation, actions in train_data_iterator:
                 if global_step >= config.num_train_steps:
                     break
+                compute_started = time.perf_counter()
+                data_wait_seconds = compute_started - batch_wait_started
                 # The data loader is intentionally infinite, so this value must be
                 # recomputed inside the batch loop. Computing it outside would leave
                 # every log record stuck at the starting epoch.
@@ -1146,9 +1157,15 @@ def train_loop(config: _config.TrainConfig):
                 # The unified data loader returns (observation, actions) tuple
                 # Move observation to device (recursively handle nested dicts and tensors)
                 with torch.profiler.record_function("h2d"):
+                    if getattr(config.model, "tactile_rtc", False):
+                        # Transfer the shared target once, then attach it to the
+                        # observation consumed by the single RTC forward.
+                        observation = dataclasses.replace(observation, actions=None)
                     observation = move_to_device(observation, device)  # noqa: PLW2901
                     actions = actions.to(torch.float32)  # noqa: PLW2901
                     actions = actions.to(device)  # noqa: PLW2901
+                    if getattr(config.model, "tactile_rtc", False):
+                        observation = dataclasses.replace(observation, actions=actions)
 
                 # Update LR for each parameter group based on its base lr
                 with torch.profiler.record_function("lr_schedule"):
@@ -1160,7 +1177,10 @@ def train_loop(config: _config.TrainConfig):
 
                 # Forward pass
                 with torch.profiler.record_function("forward"):
-                    output = model(observation, actions)
+                    if getattr(config.model, "tactile_rtc", False):
+                        output = model(observation)
+                    else:
+                        output = model(observation, actions)
                 with torch.profiler.record_function("loss_extract"):
                     loss, loss_extras = _extract_loss_and_extras(output, device=device)
                     loss_value = float(loss.item())
@@ -1193,6 +1213,8 @@ def train_loop(config: _config.TrainConfig):
                         "loss": loss_value,
                         "learning_rate": optim.param_groups[0]["lr"],
                         "grad_norm": float(grad_norm) if isinstance(grad_norm, torch.Tensor) else grad_norm,
+                        "data_s": data_wait_seconds,
+                        "compute_s": time.perf_counter() - compute_started,
                     }
                     for k, v in loss_extras.items():
                         info[k] = v.item()
@@ -1215,6 +1237,13 @@ def train_loop(config: _config.TrainConfig):
                         # Average stats over log interval
                         avg_loss = sum(info["loss"] for info in infos) / len(infos)
                         avg_lr = sum(info["learning_rate"] for info in infos) / len(infos)
+                        metric_names = (
+                            "robot_mse", "contact_mse", "supervised_steps", "data_s", "compute_s",
+                        )
+                        extra_averages = {
+                            name: sum(item[name] for item in infos if name in item) / sum(name in item for item in infos)
+                            for name in metric_names if any(name in item for item in infos)
+                        }
 
                         avg_grad_norm = None
                         if any("grad_norm" in info for info in infos):
@@ -1237,6 +1266,7 @@ def train_loop(config: _config.TrainConfig):
                             }
                             if avg_grad_norm is not None:
                                 log_payload["grad_norm"] = avg_grad_norm
+                            log_payload.update({f"Trainning/{key}": value for key, value in extra_averages.items()})
 
                             for idx, domain in enumerate(domain_names_for_logging):
                                 count_value = float(domain_loss_count_tensor[idx].item())
@@ -1256,7 +1286,7 @@ def train_loop(config: _config.TrainConfig):
                         grad_norm_text = "n/a" if avg_grad_norm is None else f"{avg_grad_norm:.6f}"
                         logging.info(
                             "Train step=%d epoch=%d epoch_batch=%d/%d epoch_progress=%.4f "
-                            "avg_loss=%.6f current_loss=%.6f lr=%.3e grad_norm=%s",
+                            "avg_loss=%.6f current_loss=%.6f lr=%.3e grad_norm=%s%s",
                             global_step,
                             current_epoch,
                             step_in_epoch + 1,
@@ -1266,6 +1296,7 @@ def train_loop(config: _config.TrainConfig):
                             loss_value,
                             avg_lr,
                             grad_norm_text,
+                            "".join(f" {key}={value:.6f}" for key, value in extra_averages.items()),
                         )
 
                         start_time = time.time()
@@ -1275,7 +1306,9 @@ def train_loop(config: _config.TrainConfig):
                     domain_loss_count_window.fill(0.0)
                     domain_loss_max_window.fill(-np.inf)
 
-                if (global_step % config.val_interval == 0) or (global_step == config.num_train_steps - 1):
+                if (global_step > 0 and global_step % config.val_interval == 0) or (
+                    global_step == config.num_train_steps - 1
+                ):
                     if val_data_loader is not None:
                         # 验证阶段需要调用模型自定义的 sample_actions() 推理接口。
                         # DDP 和 torch.compile 外层 wrapper 不一定直接暴露这个方法，所以后面会先 unwrap
@@ -1352,17 +1385,21 @@ def train_loop(config: _config.TrainConfig):
                                         break
 
                                     val_idx += 1
+                                    if getattr(config.model, "tactile_rtc", False):
+                                        val_observation = dataclasses.replace(val_observation, actions=None)
                                     val_observation = move_to_device(val_observation, device)
                                     gt_actions = val_actions.to(device=device, dtype=torch.float32)
-                                    rtc_prefix_actions = get_rtc_validation_prefix(
-                                        val_observation.action_index,
-                                        gt_actions,
-                                    )
-                                    sample_actions = model_for_inference.sample_actions(
-                                        device,
-                                        val_observation,
-                                        rtc_prefix_actions=rtc_prefix_actions,
-                                    )
+                                    if getattr(config.model, "tactile_rtc", False):
+                                        from scripts.zarr_train_ftp1_validation_func import sample_tactile_rtc_validation
+
+                                        sample_actions, initial_sample_actions, stale_sample_actions = sample_tactile_rtc_validation(
+                                            model_for_inference, device, val_observation, gt_actions,
+                                            seed=config.seed + rank * 100003 + val_idx,
+                                            return_initial_actions=True,
+                                            return_tactile_ablation=True,
+                                        )
+                                    else:
+                                        sample_actions = model_for_inference.sample_actions(device, val_observation)
                                     action_masks = combine_validation_action_masks(
                                         val_observation.action_masks,
                                         val_observation.action_loss_weights,
@@ -1394,6 +1431,12 @@ def train_loop(config: _config.TrainConfig):
                                         single_arm_action_rep_dim=config.single_arm_action_rep_dim,
                                         arm_joints_dim=FTP1_SINGLE_ARM_JOINT_DIM,
                                         reserved_action_dim=config.reserved_action_dim,
+                                        initial_sample_actions=(
+                                            initial_sample_actions if getattr(config.model, "tactile_rtc", False) else None
+                                        ),
+                                        stale_sample_actions=(
+                                            stale_sample_actions if getattr(config.model, "tactile_rtc", False) else None
+                                        ),
                                     )
                                     val_infos.append(val_info)
 
@@ -1425,6 +1468,8 @@ def train_loop(config: _config.TrainConfig):
                                     # Note: We don't call empty_cache() here to avoid performance overhead
                                     # Python's garbage collector and explicit del should be sufficient
                                     del sample_actions, gt_actions, action_masks, val_observation, val_actions
+                                    if getattr(config.model, "tactile_rtc", False):
+                                        del initial_sample_actions, stale_sample_actions
 
                             # Refresh and close progress bar properly to prevent text scrolling
                             pbar_val.refresh()
@@ -1483,8 +1528,12 @@ def train_loop(config: _config.TrainConfig):
                     model, optim, global_step, config, is_main, data_config,
                 )
                 global_step += 1
+                if stall_trace is not None:
+                    stall_trace.reset(global_step)
                 if prof is not None:
                     prof.step()
+                # Exclude validation, checkpoint saving and logging from data wait.
+                batch_wait_started = time.perf_counter()
 
     if profiler is not None and profiler_dir is not None and ((not profiler_rank0_only) or rank == 0):
         report_path = os.path.join(profiler_dir, f"report_rank{rank}.txt")
@@ -1531,7 +1580,16 @@ def main():
     # This sets all computed/derived values (e.g., action_dim, assets_dir, cache_t3_pretrained_checkpoint_dir)
     if isinstance(config, _config.FTP1TrainConfig):
         config.finalize_config()
-    train_loop(config)
+    diagnostics_dir = pathlib.Path(os.environ.get(
+        "FTP1_DIAGNOSTICS_DIR", str(pathlib.Path(config.checkpoint_base_dir) / config.name / "_logs" / config.exp_name / "diagnostics")
+    ))
+    configure_training_diagnostics(diagnostics_dir)
+    rank = int(os.environ.get("RANK", "0"))
+    with TrainingStallTrace(
+        diagnostics_dir / f"stack.rank{rank}.pid{os.getpid()}.log",
+        timeout_seconds=_read_env_int("FTP1_STALL_TRACE_SECONDS", 600),
+    ) as stall_trace:
+        train_loop(config, stall_trace=stall_trace)
 
 
 if __name__ == "__main__":

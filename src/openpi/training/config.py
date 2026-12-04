@@ -15,6 +15,7 @@ from typing_extensions import override
 import tyro
 
 from openpi.daimon_action_layout import DAIMON_ACTION_LAYOUT_VERSION
+from openpi.daimon_action_layout import DAIMON_TACTILE_RTC_LAYOUT_VERSION
 import openpi.models.model as _model
 import openpi.models.pi0_config as pi0_config
 import openpi.models.pi0_fast as pi0_fast
@@ -674,6 +675,8 @@ class MultiZarrDataConfig(DataConfig):
 
 @dataclasses.dataclass(frozen=True)
 class DaimonLeRobotDataConfig(DataConfig):
+    tactile_rtc: bool = False
+    rtc_max_delay: int = 3
     assets_dirs: pathlib.Path = tyro.MISSING
     data_dir: str = "/home/iflytek/work/tactile_lerobot/lerobot_dataset"
     lerobot_data_dir: str = "/home/iflytek/work/tactile_lerobot/lerobot_dataset"
@@ -684,10 +687,10 @@ class DaimonLeRobotDataConfig(DataConfig):
     tactile_modality: str = "defm"
     tactile_sensor_name: str = "daimon"
     max_episode_cache_size: int = 2
-    daimon_video_backend: Literal["episode_cache", "lerobot"] = "episode_cache"
+    daimon_video_backend: Literal["episode_cache", "opencv", "lerobot"] = "episode_cache"
     lerobot_video_tolerance_s: float = 0.02
     lerobot_video_backend: str = ""
-    use_episode_batch_sampler: bool = True
+    use_episode_batch_sampler: bool = False
 
     single_arm_action_rep_dim: int = FTP1_SINGLE_ARM_ACTION_REP_DIM
     single_hand_num_tactile_areas: int = FTP1_SINGLE_HAND_NUM_TACTILE_AREAS
@@ -733,10 +736,10 @@ class TransformDaimonLeRobotDataConfig(DataConfigFactory):
     tactile_modality: str = "defm"
     tactile_sensor_name: str = "daimon"
     max_episode_cache_size: int = 2
-    daimon_video_backend: Literal["episode_cache", "lerobot"] = "episode_cache"
+    daimon_video_backend: Literal["episode_cache", "opencv", "lerobot"] = "episode_cache"
     lerobot_video_tolerance_s: float = 0.02
     lerobot_video_backend: str = ""
-    use_episode_batch_sampler: bool = True
+    use_episode_batch_sampler: bool = False
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
@@ -770,6 +773,8 @@ class TransformDaimonLeRobotDataConfig(DataConfigFactory):
 @dataclasses.dataclass(frozen=True)
 class FTP1TrainConfig(TrainConfig):
     repo_id: str = tyro.MISSING
+    log_interval: int = 500
+    val_interval: int = 50000
 
     # Path to dataset_config.json file that contains dataset paths and sample ratios
     dataset_config_path: str = ""
@@ -779,13 +784,14 @@ class FTP1TrainConfig(TrainConfig):
     prompt: str = ""
     image_size: int = 224
     tactile_history_frames: int = 6
+    rtc_max_delay: int = 3
     tactile_modality: str = "defm"
     tactile_sensor_name: str = "daimon"
     max_episode_cache_size: int = 2
-    daimon_video_backend: Literal["episode_cache", "lerobot"] = "episode_cache"
+    daimon_video_backend: Literal["episode_cache", "opencv", "lerobot"] = "episode_cache"
     lerobot_video_tolerance_s: float = 0.02
     lerobot_video_backend: str = ""
-    use_episode_batch_sampler: bool = True
+    use_episode_batch_sampler: bool = False
     check_norm_params_snapshot: bool = True
 
     # ============================ INPUT & OUTPUT DEFINITION ============================
@@ -869,6 +875,8 @@ class FTP1TrainConfig(TrainConfig):
             repo_id="fake" if self.repo_id is tyro.MISSING else self.repo_id,
             base_config=(
                 DaimonLeRobotDataConfig(
+                    tactile_rtc=bool(getattr(self.model, "tactile_rtc", False)),
+                    rtc_max_delay=self.rtc_max_delay,
                     data_dir=direct_data_dir,
                     lerobot_data_dir=direct_data_dir,
                     data_dirs=self.data_dirs,
@@ -1099,7 +1107,11 @@ def get_norm_params_snapshot(config: "TrainConfig") -> dict | None:
             if key == "action_horizon" and hasattr(config, "model"):
                 val = config.model.action_horizon
             elif key == "daimon_action_layout_version":
-                val = DAIMON_ACTION_LAYOUT_VERSION
+                val = (
+                    DAIMON_TACTILE_RTC_LAYOUT_VERSION
+                    if getattr(config.model, "tactile_rtc", False)
+                    else DAIMON_ACTION_LAYOUT_VERSION
+                )
             else:
                 continue
         else:

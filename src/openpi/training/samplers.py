@@ -56,13 +56,14 @@ class EpisodeBatchSampler(torch.utils.data.Sampler[list[int]]):
             length = int(self._episode_lengths[episode_idx])
             if length <= 0:
                 continue
-            offsets = list(range(0, length, self._batch_size))
+            # Randomize chunk origins inside the episode as well as batch order.
+            # Adjacent origins produce almost identical, overlapping action chunks.
+            # Keeping one episode per batch still amortizes full-video decoding.
+            frames = np.arange(start, start + length)
             if self._shuffle:
-                rng.shuffle(offsets)
-            for offset in offsets:
-                begin = start + offset
-                end = min(start + length, begin + self._batch_size)
-                batch = list(range(begin, end))
+                rng.shuffle(frames)
+            for offset in range(0, length, self._batch_size):
+                batch = frames[offset : offset + self._batch_size].tolist()
                 source = batch[:]
                 while len(batch) < self._batch_size:
                     batch.append(source[(len(batch) - len(source)) % len(source)])

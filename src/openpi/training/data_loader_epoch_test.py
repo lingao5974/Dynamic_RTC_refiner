@@ -48,6 +48,65 @@ class _EpisodeDataset(list):
     episode_infos: ClassVar[list[object]] = [type("EpisodeInfo", (), {"length_30hz": 6})()]
 
 
+class _MixedEpisodeDataset(list):
+    episode_starts: ClassVar[list[int]] = [0, 100, 200, 300]
+    episode_infos: ClassVar[list[object]] = [SimpleNamespace(length_30hz=100) for _ in range(4)]
+
+
+def test_default_ftp1_configuration_mixes_episodes_and_uses_requested_intervals():
+    from openpi.models_pytorch.ftp1_model_config import FTP1ModelConfig
+    from openpi.training.config import DaimonLeRobotDataConfig
+    from openpi.training.config import FTP1TrainConfig
+    from openpi.training.config import TransformDaimonLeRobotDataConfig
+
+    config = FTP1TrainConfig(name="sampling-test", model=FTP1ModelConfig())
+    assert not config.use_episode_batch_sampler
+    assert not DaimonLeRobotDataConfig().use_episode_batch_sampler
+    assert not TransformDaimonLeRobotDataConfig().use_episode_batch_sampler
+    assert config.log_interval == 500
+    assert config.val_interval == 50000
+
+
+def test_cross_episode_shuffle_mixes_batches_and_partitions_ddp_frames(monkeypatch):
+    monkeypatch.setattr(data_loader_module.torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(data_loader_module.torch.distributed, "get_world_size", lambda: 2)
+    current_rank = [0]
+    monkeypatch.setattr(data_loader_module.torch.distributed, "get_rank", lambda: current_rank[0])
+    # Inspect numeric batches before Observation conversion, using the real
+    # sampler/DataLoader paths. No process group or network is required.
+    monkeypatch.setattr(data_loader_module, "DataLoaderImpl", lambda _config, loader: loader)
+    batches = []
+    for rank in range(2):
+        current_rank[0] = rank
+        loader = data_loader_module._create_torch_data_loader(  # noqa: SLF001
+            _MixedEpisodeDataset(range(400)),
+            SimpleNamespace(use_episode_batch_sampler=False),
+            batch_size=48,
+            shuffle=True,
+            num_batches=1,
+            num_workers=0,
+            seed=42,
+            framework="pytorch",
+            domain_batch_split=False,
+        )
+        batch = next(iter(loader)).tolist()
+        assert len(batch) == 24
+        assert len({frame // 100 for frame in batch}) > 1
+        batches.append(set(batch))
+    assert batches[0].isdisjoint(batches[1])
+
+
+def test_worker_loader_timeout_is_bounded_and_single_process_remains_supported(monkeypatch):
+    monkeypatch.setenv("FTP1_DATALOADER_TIMEOUT_SECONDS", "15")
+    worker_loader = TorchDataLoader(list(range(4)), local_batch_size=2, num_workers=1, framework="pytorch")
+    direct_loader = TorchDataLoader(list(range(4)), local_batch_size=2, num_workers=0, framework="pytorch")
+    assert worker_loader.torch_loader.timeout == 15
+    assert direct_loader.torch_loader.timeout == 0
+    monkeypatch.setenv("FTP1_DATALOADER_TIMEOUT_SECONDS", "-1")
+    with pytest.raises(ValueError, match="non-negative"):
+        TorchDataLoader(list(range(4)), local_batch_size=2, num_workers=1, framework="pytorch")
+
+
 def test_torch_data_loader_applies_resume_offset_before_loading_samples() -> None:
     dataset = _EpisodeDataset(range(6))
     batch_sampler = EpisodeBatchSampler(dataset, batch_size=2, shuffle=False, seed=0)
@@ -91,7 +150,7 @@ def test_distributed_loader_uses_common_sampler_seed_and_rank_local_worker_seed(
     monkeypatch.setattr(data_loader_module.torch.distributed, "get_rank", lambda: 3)
     monkeypatch.setattr(data_loader_module, "TorchDataLoader", FakeTorchDataLoader)
 
-    data_loader_module._create_torch_data_loader(
+    data_loader_module._create_torch_data_loader(  # noqa: SLF001
         list(range(16)),
         SimpleNamespace(use_episode_batch_sampler=False),
         batch_size=8,
@@ -114,7 +173,7 @@ def test_distributed_loader_rejects_truncated_global_batch(monkeypatch: pytest.M
     monkeypatch.setattr(data_loader_module.torch.distributed, "get_rank", lambda: 0)
 
     with pytest.raises(ValueError, match="must be divisible by world size"):
-        data_loader_module._create_torch_data_loader(
+        data_loader_module._create_torch_data_loader(  # noqa: SLF001
             list(range(16)),
             SimpleNamespace(use_episode_batch_sampler=False),
             batch_size=10,

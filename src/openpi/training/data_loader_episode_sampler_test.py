@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import numpy as np
+
 from openpi.training.samplers import EpisodeBatchSampler
 
 
@@ -38,3 +40,17 @@ def test_episode_sampler_resume_offset_is_one_shot() -> None:
 
     assert list(sampler) == [[3, 4, 5, 6], [7, 7, 7, 7]]
     assert list(sampler) == [[0, 1, 2, 0], [3, 4, 5, 6], [7, 7, 7, 7]]
+
+
+def test_shuffled_episode_batches_cover_frames_and_reduce_adjacent_chunk_repetition() -> None:
+    dataset = _dataset([240, 240])
+    samplers = [EpisodeBatchSampler(dataset, 24, shuffle=True, seed=42, world_size=2, rank=r) for r in range(2)]
+    batches = [batch for sampler in samplers for batch in sampler]
+    assert sorted(index for batch in batches for index in batch) == list(range(480))
+    for batch in batches:
+        assert len({index // 240 for index in batch}) == 1
+        assert np.ptp(batch) > 24  # Origins span the episode rather than one adjacent 24-frame window.
+    assert list(samplers[0]) == list(samplers[0])
+    original = list(samplers[0])
+    samplers[0].set_epoch(1)
+    assert list(samplers[0]) != original

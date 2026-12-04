@@ -330,15 +330,27 @@ def _norm_stats_from_jsonable(json_stats: dict) -> dict:
     return parsed
 
 
+def _open_video_capture(video_path: Path):
+    # DataLoader already parallelizes across workers/ranks. FFmpeg's default
+    # thread pool per video oversubscribes the CPU and slows random frame reads.
+    thread_count_property = getattr(cv2, "CAP_PROP_N_THREADS", None)
+    if thread_count_property is None:
+        cap = cv2.VideoCapture(str(video_path))
+    else:
+        cap = cv2.VideoCapture(str(video_path), cv2.CAP_FFMPEG, [thread_count_property, 1])
+    if not cap.isOpened():
+        cap.release()
+        raise FileNotFoundError(f"Could not open video: {video_path}")
+    return cap
+
+
 def _video_frame_count(video_path: Path) -> int:
     """只读取视频帧数，不解码真实图像。
 
     这个函数主要用于 dataset 初始化阶段做长度对齐检查。用 OpenCV 的
     CAP_PROP_FRAME_COUNT 可以快速得到 mp4 帧数，避免初始化时加载完整视频。
     """
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        raise FileNotFoundError(f"Could not open video: {video_path}")
+    cap = _open_video_capture(video_path)
     count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     cap.release()
     if count <= 0:
@@ -371,6 +383,41 @@ def _read_video_rgb(video_path: Path, image_size: int) -> np.ndarray:
     if not frames:
         raise ValueError(f"Video contains no readable frames: {video_path}")
     return np.asarray(frames, dtype=np.uint8)
+
+
+def _read_video_rgb_frames_opencv(
+    video_path: Path, frame_indices: np.ndarray, *, image_size: int
+) -> np.ndarray:
+    """Seek once and decode only the span needed by one camera/tactile history.
+
+    Use the same resize and BGR-to-RGB conversion as the full episode reader.
+    Preserve requested order and repeated indices, including start-of-episode
+    history padding. No live decoder handles are kept across samples or workers.
+    """
+    indices = np.asarray(frame_indices, dtype=np.int64)
+    if indices.ndim != 1 or not indices.size or np.any(indices < 0):
+        raise ValueError("Video frame indices must be a nonempty, non-negative 1D array")
+    unique_indices, inverse = np.unique(indices, return_inverse=True)
+    frames = np.empty((len(unique_indices), image_size, image_size, 3), dtype=np.uint8)
+    cap = _open_video_capture(video_path)
+    try:
+        next_frame = int(unique_indices[0])
+        if next_frame and not cap.set(cv2.CAP_PROP_POS_FRAMES, next_frame):
+            raise OSError(f"Could not seek to frame {next_frame} in {video_path}")
+        for output_index, target_frame in enumerate(unique_indices):
+            while next_frame < target_frame:
+                if not cap.grab():
+                    raise IndexError(f"Could not decode frame {next_frame} in {video_path}")
+                next_frame += 1
+            ok, frame_bgr = cap.read()
+            if not ok:
+                raise IndexError(f"Could not decode frame {target_frame} in {video_path}")
+            frame_bgr = cv2.resize(frame_bgr, (image_size, image_size), interpolation=cv2.INTER_AREA)
+            frames[output_index] = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            next_frame = int(target_frame) + 1
+    finally:
+        cap.release()
+    return frames[inverse]
 
 
 def _import_lerobot_decode_video_frames():
@@ -604,9 +651,9 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         self.lerobot_video_backend = getattr(data_config, "lerobot_video_backend", None) or None
         self.prompt = str(data_config.prompt).strip()
         self.split = split
-        if self.daimon_video_backend not in {"episode_cache", "lerobot"}:
+        if self.daimon_video_backend not in {"episode_cache", "opencv", "lerobot"}:
             raise ValueError(
-                "daimon_video_backend must be one of ['episode_cache', 'lerobot'], "
+                "daimon_video_backend must be one of ['episode_cache', 'opencv', 'lerobot'], "
                 f"got {self.daimon_video_backend!r}"
             )
 
@@ -878,6 +925,10 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
     def _read_camera_frame(self, episode: dict, key: str, frame_idx: int) -> np.ndarray:
         if self.daimon_video_backend == "episode_cache":
             return episode[key][frame_idx]
+        if self.daimon_video_backend == "opencv":
+            return _read_video_rgb_frames_opencv(
+                episode[f"{key}_path"], np.asarray([frame_idx]), image_size=self.image_size
+            )[0]
         path_key = f"{key}_path"
         return _read_video_rgb_frames_lerobot(
             episode[path_key],
@@ -901,6 +952,8 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         indices = np.clip(indices, 0, total_frames - 1)
         if self.daimon_video_backend == "episode_cache":
             return episode[key][indices]
+        if self.daimon_video_backend == "opencv":
+            return _read_video_rgb_frames_opencv(episode[f"{key}_path"], indices, image_size=self.image_size)
         return _read_video_rgb_frames_lerobot(
             episode[f"{key}_path"],
             indices,

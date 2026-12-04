@@ -5,36 +5,21 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
 
-repo_id="daimon_joint_gripper_relative_no_force_v1"
-python_bin="${PYTHON_BIN:-python}"
+repo_id="daimon_tactile_rtc_contact_v16"
+python_bin="${PYTHON_BIN:-${CONDA_ENV_PATH:-/workspace/mnt/lingao/conda/envs/ftp_policy}/bin/python}"
 
 # 在这里直接写 LeRobot 数据集路径。
 # 单数据集：保留一行即可。
 # 多数据集：继续往数组里追加路径，每个数据集都应是 LeRobot 根目录。
 LEROBOT_DATA_DIRS=(
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0629_garbage_bag"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0707_garbage_bag"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0708_garbage_bag"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0711_garbage_bag"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0728_bag"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0730_bag"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0731_bag_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0731_bag_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0805_chips_tang"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0806_chips_tang"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0807_chips_tang_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0807_chips_tang_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0819_chips_tang_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0819_chips_tang_2"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0820_chips_tang_1"
-    "/workspace/mnt/lingao/sl_tactile_lerobot/0820_chips_tang_2"
+    "/workspace/mnt/lingao/data/sl_tactile/sl_tactile/test_chip"
 )
 
 assets_base_dir="${ASSETS_BASE_DIR:-/workspace/mnt/lingao/model_code/ftp1-policy/assets}"
-daimon_video_backend="${DAIMON_VIDEO_BACKEND:-lerobot}"
+daimon_video_backend="${DAIMON_VIDEO_BACKEND:-episode_cache}"
 lerobot_video_tolerance_s="${LEROBOT_VIDEO_TOLERANCE_S:-0.02}"
 lerobot_video_backend="${LEROBOT_VIDEO_BACKEND:-pyav}"
-export OPENPI_DATA_HOME="${OPENPI_DATA_HOME:-/workspace/mnt/lingao/code/checkpoints/openpi}"
+export OPENPI_DATA_HOME="${OPENPI_DATA_HOME:-/workspace/mnt/lingao/checkpoints/pretrained/openpi}"
 export PYTHONPATH="${REPO_ROOT}/src:${REPO_ROOT}/packages/openpi-client/src:${PYTHONPATH:-}"
 
 DATA_ARGS=()
@@ -62,7 +47,8 @@ COMPUTE_ARGS=(
   "${DATA_ARGS[@]}"
   --image_size=224
   --tactile_history_frames=6
-  --tactile_modality=defm
+  --tactile_modality=defm_change
+  --tactile_rtc
   --tactile_sensor_name=daimon
   --daimon_video_backend=${daimon_video_backend}
   --lerobot_video_tolerance_s=${lerobot_video_tolerance_s}
@@ -76,7 +62,7 @@ COMPUTE_ARGS=(
   --norm_batch_size=${NORM_BATCH_SIZE:-8}
   --norm_num_workers=${NORM_NUM_WORKERS:-0}
   --norm_sample_ratio=${NORM_SAMPLE_RATIO:-1.0}
-  --val_ratio=${VAL_RATIO:-0.001}
+  --val_ratio=${VAL_RATIO:-0.01}
 )
 
 

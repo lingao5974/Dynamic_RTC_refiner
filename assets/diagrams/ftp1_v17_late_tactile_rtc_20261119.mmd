@@ -1,0 +1,31 @@
+flowchart TB
+    subgraph INITIAL[初次生成动作 chunk：默认 10 步 Euler]
+        direction LR
+        N["动作噪声 x(1)"] --> A["前 6 步：t > 0.4<br/>同一个 Action Expert<br/>触觉关闭"]
+        A --> C["保存原始 x(0.4)<br/>与 VLM K/V 缓存"]
+        C --> B["后 4 步：t ≤ 0.4<br/>同一个 Action Expert<br/>原条件 + 触觉"]
+        B --> O["x(0)：30 步动作 chunk<br/>关节 / 夹爪 / 接触"]
+        V["chunk 起点的图像、文本、初始 state<br/>VLM 图文 K/V + 状态条件"] --> A
+        V --> B
+        T["左右各 6 帧触觉（30 Hz）<br/>空间编码 + 因果时序融合<br/>触觉专家 K/V"] --> B
+    end
+    subgraph UPDATE[同一 chunk 内的后续触觉 RTC 更新]
+        direction LR
+        R["复用原始 x(0.4)、VLM 缓存<br/>初始 state / RGB / 文本不刷新"] --> F["只重跑 t = 0.4 → 0 的 4 步<br/>每步固定已承诺的动作前缀"]
+        NT["最新左右触觉历史<br/>重新编码触觉 K/V"] --> F
+        P["RTC 已执行 / 已承诺前缀<br/>k > 0 时默认固定前 min(k+3,30) 步"] --> F
+        F --> U["返回完整动作 chunk<br/>前缀原样保留，只更新后缀"]
+    end
+    C -. 每次更新复用同一份原始缓存 .-> R
+    TRAIN["训练采用相同全局时间门控<br/>每个样本只采一次 t、一次 forward、一个后缀 loss<br/>t 是去噪时间，不是执行秒数"]
+    CFG["适用：tactile_rtc=True<br/>tactile_rtc_late_fusion=True<br/>tactile_rtc_split_time=0.4"]
+    classDef visual fill:#EAF3FD,stroke:#1768B8,color:#172B4D;
+    classDef tactile fill:#FFF1DD,stroke:#B9650C,color:#172B4D;
+    classDef cache fill:#F2ECFB,stroke:#7852B8,color:#172B4D;
+    classDef output fill:#E8F6EF,stroke:#197852,color:#172B4D;
+    classDef note fill:#F2F5F9,stroke:#7A8BA3,color:#172B4D;
+    class V,A visual;
+    class B,T,NT,F tactile;
+    class C,R cache;
+    class O,U output;
+    class N,P,TRAIN,CFG note;

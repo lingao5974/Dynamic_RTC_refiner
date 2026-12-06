@@ -1,4 +1,7 @@
-"""Train only the execution-side head on logged, aligned within-state residual pairs."""
+"""Train the legacy 30 Hz RTC residual from paired logs.
+
+For FS-compatible 90 Hz LeRobot training, run scripts_exp_lerobot/daimon/train_v17_gripper_fs.sh.
+"""
 
 import argparse
 from pathlib import Path

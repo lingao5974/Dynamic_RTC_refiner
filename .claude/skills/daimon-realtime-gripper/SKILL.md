@@ -76,4 +76,4 @@ RTC 切换后缀时也切换接触状态，以同一步的有效计划决定是�
 对应的基础计划及毫米标定；归档中的两条 gripper 列无法提供该配对。
 
 使用当前机器的 `test_chip` 原始 episode 微调 v17 时，先在独立的 `ASSETS_BASE_DIR` 生成与当前数据路径匹配的归一化统计。
-独立夹爪修复头从配对 NPZ 训练，输出供执行端加载的 `repair.pt`。两套启动命令见 [test_chip 训练命令](../../../scripts_exp_lerobot/daimon/TRAIN_TACTILE_RTC.md#test_chip-训练命令)。
+当前独立夹爪训练使用 `scripts_exp_lerobot/daimon/train_v17_gripper_fs.sh` 直接运行相邻 FS 仓库的原生 90 Hz 模型和训练器，默认冻结 v17 第 29999 步 checkpoint，读取 `sl_tactile_change/test_chip`，每个 batch 两种接触阶段各半。其 `best.pt` 预测原生子帧位移，训练缩放为 1000。原 30 Hz RTC 残差头的 `repair.pt` 使用另一种输出语义。两套启动命令见 [test_chip 训练命令](../../../scripts_exp_lerobot/daimon/TRAIN_TACTILE_RTC.md#test_chip-训练命令)。

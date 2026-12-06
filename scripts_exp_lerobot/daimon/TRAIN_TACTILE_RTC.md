@@ -18,18 +18,13 @@ bash scripts_exp_lerobot/daimon/train_daimon_tactile_rtc.sh
 
 ## 训练独立夹爪修复模块
 
-先将 `PAIRED_TRAIN_DIR` 设为真实配对 NPZ 所在目录，每个 chunk 一个文件。当前 `test_chip` 归档缺少修复量标签。
-
 ```bash
 cd /workspace/mnt/lingao/model_code/ftp1-policy-dyna-rtc
-export PYTHONPATH="$PWD/src:$PWD/packages/openpi-client/src:$PWD${PYTHONPATH:+:$PYTHONPATH}"
-REPAIR_PT="$PWD/checkpoints/gripper_repair/$(date +%Y%m%d_%H%M%S)/repair.pt"
-
-mkdir -p "$(dirname "$REPAIR_PT")" && \
-  /workspace/mnt/lingao/conda/envs/ftp_policy/bin/python scripts/train_daimon_gripper_repair.py \
-    "${PAIRED_TRAIN_DIR:?请先将 PAIRED_TRAIN_DIR 设为配对 NPZ 目录}" "$REPAIR_PT" \
-    --device cuda:0 --epochs 10
+DATA_DIRS=/workspace/mnt/lingao/data/sl_tactile/sl_tactile_change/test_chip \
+bash scripts_exp_lerobot/daimon/train_v17_gripper_fs.sh
 ```
+
+此命令直接使用相邻 `ftp1-policy-fs` 仓库的原生 90 Hz 训练器、模型和采样器。默认冻结本次主模型完成 30,000 步后的权重 `daimon_tactile_rtc_v17_chip_hold_30k/29999`。默认 8 卡、全局 batch 320、100 轮。启动时会打印输出目录，其中 `best.pt` 按两个阶段的平均验证 MAE 选择，`last.pt` 用于续训。可用 `VTLA_CHECKPOINT_DIR`、`OUTPUT_DIR`、`FTP1_FS_ROOT` 分别指定冻结的 VLM、训练输出及参考仓库位置。
 
 ## 数据和输出
 
@@ -37,7 +32,17 @@ mkdir -p "$(dirname "$REPAIR_PT")" && \
 
 主模型从 v17 第 80,000 步权重初始化，默认单机 8 卡、全局 batch size 192，再训练 30,000 个优化步。`RTC_HOLD_GRIPPER_PREFIX=true` 使 RTC 尚待执行的承诺前缀沿用启动时的夹爪参考值。权重写入 `$CHECKPOINT_BASE_DIR/ftp1/daimon_tactile_rtc_v17_chip_hold_30k/<步数>/`。
 
-**夹爪修复模块。** 标签为同一下发前状态、同一控制步的 `expert_step_mm - base_step_mm`。`test_chip` 中的 `action.gripper` 等于同帧实测位置，缺少这两个毫米制配对字段。部署时默认由任一侧预测接触触发修复。训练输入取下发前的左右触觉，并用将要部署的主模型提取当前 chunk 的 VLM 特征。上述命令使用单卡、batch size 16，输出的 `$REPAIR_PT` 供执行端的 `--repair-checkpoint` 加载。[完整 NPZ 字段与形状](#修复头的训练数据)
+**夹爪修复模块（FS）。** 从 LeRobot 每行的三个真实子帧还原 90 Hz 序列。以各 chunk 起点冻结 VLM 的末层有效 token 均值和当前左右单帧触觉为输入，训练标签为 `1000 × (action_gripper[n+1] − action_gripper[n])`，仅在同一 episode 内求差。推理用 `predict_delta` 或 `predict_images` 返回已除以 1000 的原始位置单位增量。该缩放因子用于训练数值尺度，物理单位换算仍依赖标定。
+
+| FS 训练设置 | 规则 |
+| --- | --- |
+| 接触建立 | 下一次双侧接触前 0.3 秒（27 个原生帧）内，当前尚未双侧接触且位移增量小于 −1e−8，可包含单侧先接触。 |
+| 双侧接触 | 当前左右接触标记都为 1，默认要求连续 1 帧。保留正、负和零位移。候选中剔除左右触觉同时全黑且位移为零的步。 |
+| 采样与划分 | 每个训练 batch 两阶段各 50%，按整个 episode 留出 2% 验证，seed 42。未来接触时刻只用于离线选样。 |
+| 架构 | 左右共享 ViT，patch 16、12 头、3 层编码和 9 层 trunk、CLS 池化。左右各 768 维，冻结 VLM 特征投影至 768 维，三路拼接后使用 `2304 → 256 → 64 → 1` 回归头。 |
+| 优化 | Smooth L1（β=0.1）、AdamW（学习率和权重衰减均为 1e−4）、余弦学习率、梯度裁剪 1.0。 |
+
+**执行接口。** FS 权重的输出是一个 90 Hz 周期内的完整位移，FS 的在线调用以实测位置加该位移得到目标。本仓库下文的 30 Hz RTC 执行器使用另一种权重，输出定义为相对基础计划的额外毫米修正。将 FS 权重直接传给这个残差执行器会被格式检查拒绝。
 
 ## v17 分段去噪
 
@@ -85,7 +90,7 @@ python scripts/serve_ftp1_daimon_policy.py \
 ```
 
 执行端也设置上述 `PYTHONPATH`。将 `DAIMON_ADAPTER` 设为现场 Python 驱动工厂的
-`模块:函数`，`REPAIR_PT` 设为独立夹爪修复模块训练所得的权重，`MM_PER_RAW_UNIT` 设为标定比例。
+`模块:函数`，`REPAIR_PT` 设为原 30 Hz 配对残差头的权重，`MM_PER_RAW_UNIT` 设为标定比例。
 
 ```bash
 python scripts/execute_daimon_tactile_rtc.py \
@@ -134,13 +139,13 @@ RTC 交接同时切换动作和接触序列。若回复在 MLP 计算期间到�
 | 第 13、14 帧参考相同，新修正为 0 | 首个目标 **14** |
 | 第 16 帧才执行完并交接 | 从第 17 帧下发，锚点随实际游标移动 |
 
-### 修复头的训练数据
+### 原 30 Hz RTC 残差头的配对数据
 
 修复头复用 `ftp1-policy-fs` 的设计：最新左右触觉经过共享 ViT 和 CLS 池化，按固定左右顺序与投影后的当前 chunk VLM 特征拼接，再经 MLP 输出一个标量。此处独立权重的语义为 **每控制步额外增加的毫米数**，使用独立 checkpoint 格式。参考仓库的 `next_pos_minus_current_pos` 权重训练目标不同。
 
 检查的 v17 原始 episode 有位置、接触和同步帧号，缺少**同一下发前状态的专家期望单步增量与对应基础计划单步增量**。简单的位置差、接触标签或限幅后的执行误差均不能直接充当额外修正标签。收集配对数据时记录 episode、chunk/计划版本、控制步、当时生效的基础计划、专家目标与各路采集/下发时刻。在同一前序状态、同一控制时间间隔和同一物理方向计算两者增量，标签为 `expert_step_mm - base_step_mm`。已累计的触觉修正不能重复算入本步标签。按 episode 划分训练与验证集，训练目录仅放训练集。
 
-训练入口接受每个 chunk 一份 NPZ，包含以下字段。所有时间为同一单调时基的有符号整数纳秒。N 为该 chunk 中存在有效配对的步数。
+保留的 `scripts/train_daimon_gripper_repair.py` 接受每个 chunk 一份 NPZ，包含以下字段。所有时间为同一单调时基的有符号整数纳秒。N 为该 chunk 中存在有效配对的步数。
 
 | 字段 | 形状与来源 |
 | --- | --- |
@@ -155,9 +160,10 @@ RTC 交接同时切换动作和接触序列。若回复在 MLP 计算期间到�
 
 | 路径 | 改动 |
 | --- | --- |
+| `scripts_exp_lerobot/daimon/train_v17_gripper_fs.sh` | 以指定的 LeRobot 数据和 v17 冻结权重启动 FS 原版 90 Hz 训练器 |
 | `src/openpi/models_pytorch/ftp1_pytorch.py`、`src/openpi/policies/ftp1_inference_wrapper.py` | 冷启动可选缓存 VLM 末层池化值，复用 v17 分段采样和反归一化 |
 | `src/openpi/policies/daimon_tactile_rtc_policy.py`、`scripts/serve_ftp1_daimon_policy.py` | 服务开关、能力元数据、夹爪前缀占位及原样返回 |
-| `src/openpi/models_pytorch/daimon_gripper_repair.py`、`scripts/train_daimon_gripper_repair.py` | 独立修复头、因果配对数据读取和训练 |
+| `src/openpi/models_pytorch/daimon_gripper_repair.py`、`scripts/train_daimon_gripper_repair.py` | 原 30 Hz 毫米残差头、因果配对数据读取和训练 |
 | `packages/openpi-client/src/openpi_client/daimon_rtc_execution.py`、`scripts/execute_daimon_tactile_rtc.py` | 异步请求、控制游标、毫米制交接、限幅回执和驱动适配入口 |
 | `src/openpi/dataset_daimon_tactile_rtc.py`、`src/openpi/training/config.py` | 主模型训练时可选持平未知夹爪前缀 |
 | 本目录 `train_daimon_ftp1_mix.sh`、`train_daimon_ftp1_mix_2node_16gpu.sh`、`launch_daimon_ftp1_mix_2node_16gpu.sh` | 单机、双机训练透传前缀开关 |

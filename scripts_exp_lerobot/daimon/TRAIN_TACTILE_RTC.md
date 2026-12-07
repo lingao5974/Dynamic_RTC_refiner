@@ -58,7 +58,7 @@ bash scripts_exp_lerobot/daimon/train_v17_gripper_fs.sh
 
 ## v17 异步执行与独立夹爪修复
 
-![FTP1 v17 分段触觉去噪、RTC 后台更新与接触触发的夹爪修复](../../assets/diagrams/ftp1_v17_contact_rtc_architecture_zh.png)
+![共享 DiT 的两段去噪、30 Hz RTC 夹爪残差执行与 90 Hz FS 夹爪训练](../../assets/diagrams/ftp1_v17_dit_rtc_fs_zh.png)
 
 ### 从数据到驱动的夹爪坐标
 

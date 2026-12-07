@@ -64,7 +64,7 @@ If VSCode reports `ModuleNotFoundError: No module named 'torch'`, the launch tar
 RTC 切换后缀时也切换接触状态，以同一步的有效计划决定是否应用修正。
 
 交接时使用执行游标和该步实测宽度，以返回计划的实际参考为锚，一次平移所有未执行帧。
-去噪时间与执行步的区别、接触门控和逐帧毫米算例见 [v17 中文结构图与说明](../../../scripts_exp_lerobot/daimon/V17_ARCHITECTURE_ZH.md)。
+去噪时间与执行步的区别、接触门控和逐帧毫米算例见 [v17 中文结构图与说明](../../../scripts_exp_lerobot/daimon/V17_ARCHITECTURE_ZH.md)。两份说明共用一张 [可编辑的 SVG 源图](../../../assets/diagrams/ftp1_v17_dit_rtc_fs_vector_zh.svg)。
 其后从零累计新修正，驱动限幅后的回执用于消除未执行的修正量。参考仓库的相邻位置差权重与此处监督目标不同。
 部署命令、现场驱动三个方法、单位标定、配对日志格式及 PNG 见[训练与部署说明](../../../scripts_exp_lerobot/daimon/TRAIN_TACTILE_RTC.md#v17-异步执行与独立夹爪修复)。
 

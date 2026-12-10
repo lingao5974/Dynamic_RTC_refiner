@@ -46,9 +46,9 @@ else
 fi
 
 COMPUTE_ARGS=(
-  --repo_id=${repo_id}
-  --config_name=${config_name}
-  --assets_base_dir=${assets_base_dir}
+  "--repo_id=${repo_id}"
+  "--config_name=${config_name}"
+  "--assets_base_dir=${assets_base_dir}"
   "${DATA_ARGS[@]}"
   --image_size=224
   --tactile_history_frames=6

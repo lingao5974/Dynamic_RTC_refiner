@@ -2,7 +2,9 @@
 
 Use Python 3.11 or 3.12 on Linux and follow the installation in [README](README.md).
 
-Run `uv run ruff check .` and `uv run ruff format --check .` before submitting changes. Keep imports sorted, one import per line, with a maximum line length of 120.
+Run `ruff check .` and `ruff format --check .` before submitting changes. Keep imports sorted, one import per line, with a maximum line length of 120.
+
+Install development tools with `python -m pip install pytest ruff pre-commit` in the active Conda environment.
 
 Keep changes focused on VLA VLA training, tactile RTC inference and gripper refinement. Preserve checkpoint parameter names, normalization contracts, physical units and causal timestamps. Include validation results and clearly distinguish offline checks from robot experiments.
 

@@ -5,11 +5,17 @@ description: Maintain VLA v17 tactile VLA training, normalization, staged denois
 
 # VLA 触觉 VLA 与 RTC
 
-安装和可复制训练命令统一维护在根目录 [README](../../../README.md)。训练入口为 `scripts/train_vla.sh`，归一化入口为 `scripts/compute_norm_stats.sh`。不依赖其他工作区仓库。
+安装和可复制训练命令统一维护在根目录 [README](../../../README.md)。用户使用 Conda 激活环境后运行 `bash install.sh`，由 pip 同时安装项目和本地客户端，并安装 Transformers 扩展。必要的兼容版本直接约束在 pyproject.toml，不能只写在某种包管理器的覆盖配置里。PyTorch 训练只需要 CPU JAX，不安装 JAX CUDA 插件。
+
+`requirements.txt` 是供 Conda 环境中 pip 安装的运行依赖清单，包含两个本地可编辑包，由 `uv export --frozen --no-dev --no-hashes --output-file requirements.txt` 从开发锁文件导出。修改依赖后同时更新 uv.lock 和该清单，用户安装流程只使用 Conda 和 pip。
+
+训练配置统一写在 `.env.train`（Git 忽略，模板 `.env.train.example`）。对外入口 `bash train_vla.sh` 自动计算归一化，再调用内部 `scripts/train_vla.sh`。数据、初始权重、输出目录只在本地配置填写，发布代码不保留机器路径。运行中的任务使用源码快照，不受 README 或根目录启动脚本调整影响。
 
 对外项目名为 Dynamic RTC Refiner，配置名及输出目录前缀为 `dynamic_rtc_refiner`，模型 Python 标识符使用 VLA。改名不改变 state_dict 参数键、动作布局版本或归一化语义。旧配置名和旧服务标识仅作为读取兼容别名保留。
 
 新训练默认全部随机初始化、不加载任务 checkpoint。`VLM_PRETRAINED_PATH` 只初始化图文骨干：通过 `read_vlm_state` 严格校验全部 VLM 键和形状，再加载至 PaliGemma 内部模型；动作专家、触觉专家、触觉编码器与适配层保留随机初始化。它不能和任务 checkpoint 或 RESUME 同时使用。训练日志必须记录实际初始化模式，不能将加载旧任务权重的微调称为从头训练。
+
+“继承旧模型，在新数据上从头计步”对应 `PYTORCH_WEIGHT_PATH=<old checkpoint>`、`RESUME=false`、`load_optimizer_from_weight_path=False`，新建实验，优化器与 global_step 从零开始；不会随机重置已加载的 VLM、动作专家或触觉参数。使用新数据的归一化，并在运行说明中写清楚初始化 checkpoint 和计步起点，避免和全随机初始化、原实验断点续训混淆。
 
 ## 模型与训练约定
 

@@ -9,7 +9,7 @@ description: Maintain the native 90 Hz VLM tactile gripper model and the separat
 
 ## 原生 90 Hz 模型
 
-训练入口：`scripts/train_gripper.sh` → `scripts/train_gripper.py`。离线评估：`scripts/eval_gripper.py`。模型：`src/openpi/models_pytorch/tactile_gripper_delta.py`。
+对外训练入口：`bash train_gripper.sh`，读取与 VLA 相同的 `.env.train`，默认选择本次实验的最终 VLA 权重。内部调用 `scripts/train_gripper.sh` → `scripts/train_gripper.py`。离线评估：`scripts/eval_gripper.py`。模型：`src/openpi/models_pytorch/tactile_gripper_delta.py`。
 
 - 与原 FS 实现保持相同架构、标签、采样和训练方法。冻结当前 chunk 起点 RGB+文本的 VLM 最后层有效 token 均值；投影为 768 维。左右当前触觉共享 ViT 编码器，各输出 768 维，保留左右次序。三路拼接经过 `2304 → 256 → 64 → 1`。
 - 数据入口 `dataset_vlm_tactile_gripper.py` 读取 LeRobot v3 的 Parquet、episode 元数据与原始 90 Hz 子帧视频。只取快接触且正在闭合，以及左右同时接触的相邻子帧。每个训练 batch 两种阶段各半，按 episode 留出验证集；DDP 在每个 rank 保持阶段平衡。

@@ -223,10 +223,10 @@ fi
 
 TRAIN_ARGS=(
   "${config_name}"
-  --exp_name=${exp_name}
-  --repo_id=${repo_id}
-  --checkpoint_base_dir=${checkpoint_base_dir}
-  --assets_base_dir=${assets_base_dir}
+  "--exp_name=${exp_name}"
+  "--repo_id=${repo_id}"
+  "--checkpoint_base_dir=${checkpoint_base_dir}"
+  "--assets_base_dir=${assets_base_dir}"
   "${DATA_ARGS[@]}"
   --image_size=224
   --tactile_history_frames=6
@@ -336,7 +336,7 @@ else
 fi
 
 if [ -n "${pytorch_weight_path}" ]; then
-  TRAIN_ARGS+=(--pytorch_weight_path=${pytorch_weight_path})
+  TRAIN_ARGS+=("--pytorch_weight_path=${pytorch_weight_path}")
 fi
 
 if [ -n "${VLM_PRETRAINED_PATH:-}" ]; then

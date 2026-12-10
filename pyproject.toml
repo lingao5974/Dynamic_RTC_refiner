@@ -11,11 +11,13 @@ dependencies = [
     "einops>=0.8.0",
     "flax==0.10.2",
     "fsspec[gcs]>=2024.6.0",
-    "jax[cuda12]==0.5.3",
+    "jax==0.5.3",
+    "ml-dtypes==0.4.1",
+    "tensorstore==0.1.74",
     "jaxtyping==0.2.36",
     "numpy>=1.22.4,<2.0.0",
-    "numpydantic>=1.6.6",
-    "opencv-python>=4.10.0.84",
+    "numpydantic>=1.6.6,<2",
+    "opencv-python>=4.10.0.84,<4.12",
     "openpi-client",
     "orbax-checkpoint==0.11.13",
     "pillow>=11.0.0",
@@ -26,13 +28,13 @@ dependencies = [
     "scipy>=1.11",
     "pyarrow>=14",
     "pandas>=2.0",
-    "av>=15",
+    "av==16.0.1",
     "matplotlib>=3.8",
     "etils[epath]>=1.9",
-    "optax>=0.2.3",
+    "optax==0.2.8",
     "tqdm-loggable>=0.2",
     "typing-extensions>=4.12.2",
-    "tyro>=0.9.5",
+    "tyro==0.9.5",
     "wandb>=0.19.1",
     "swanlab",
     "filelock>=3.16.1",
@@ -40,7 +42,7 @@ dependencies = [
     "treescope>=0.1.7",
     "transformers==4.53.2",
     "rich>=14.0.0",
-    "timm",
+    "timm==1.0.28",
 ]
 
 
@@ -56,7 +58,6 @@ dev = [
 
 [tool.uv]
 environments = ["sys_platform == 'linux'"]
-override-dependencies = ["ml-dtypes==0.4.1", "tensorstore==0.1.74", "av==16.0.1"]
 
 [tool.uv.sources]
 openpi-client = { workspace = true }

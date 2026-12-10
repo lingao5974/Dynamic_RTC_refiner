@@ -1,4 +1,4 @@
-"""Raw Daimon recordings on a fixed, chunk-start-relative tactile RTC timeline."""
+"""Daimon recordings and LeRobot v3 on a chunk-start-relative tactile RTC timeline."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
+from openpi import lerobot_v3_rtc
 from openpi.daimon_action_layout import DAIMON_CONTACT_COLUMNS
 from openpi.daimon_action_layout import DAIMON_STATE_COLUMNS
 from openpi.daimon_action_layout import get_daimon_contact_layout_indices
@@ -86,6 +87,9 @@ class DaimonTactileRTCDataset(DaimonLeRobotDataset):
     def _discover_episode_dirs(self) -> list[_EpisodeSource]:
         sources = []
         for root in self.dataset_dirs:
+            if (root / "meta/info.json").is_file():
+                sources.extend(lerobot_v3_rtc.discover_episodes(root, self.prompt))
+                continue
             episodes = [root] if (root / "robot_change.csv").exists() else sorted(root.glob("episode_*"))
             for episode in episodes:
                 if not episode.is_dir():
@@ -95,7 +99,7 @@ class DaimonTactileRTCDataset(DaimonLeRobotDataset):
                 prompt = self.prompt or "Manipulate the chip using visual and tactile feedback."
                 sources.append(_EpisodeSource(episode / "robot_change.csv", root, prompt))
         if not sources:
-            raise FileNotFoundError(f"No raw Daimon episodes in {self.dataset_dirs}")
+            raise FileNotFoundError(f"No raw Daimon or LeRobot v3 episodes in {self.dataset_dirs}")
         return sources
 
     def _video_paths(self, episode_dir: Path) -> dict[str, Path]:
@@ -107,6 +111,8 @@ class DaimonTactileRTCDataset(DaimonLeRobotDataset):
         }
 
     def _build_episode_info(self, source: _EpisodeSource) -> _EpisodeInfo:
+        if isinstance(source, lerobot_v3_rtc.V3EpisodeSource):
+            return lerobot_v3_rtc.build_episode_info(source)
         data = read_raw_episode_metadata(source.path.parent, source.prompt)
         counts = {key: _video_frame_count(path) for key, path in self._video_paths(source.path.parent).items()}
         valid = np.ones(len(data["robot_joints"]), dtype=bool)
@@ -127,10 +133,14 @@ class DaimonTactileRTCDataset(DaimonLeRobotDataset):
         )
 
     def _load_lerobot_jsonl_episode_metadata(self, info: _EpisodeInfo) -> dict:
+        if isinstance(info, lerobot_v3_rtc.V3EpisodeInfo):
+            return lerobot_v3_rtc.read_episode_metadata(info)
         data = read_raw_episode_metadata(info.path.parent, info.prompt)
         return {key: value[: info.length_30hz] for key, value in data.items()}
 
     def _load_lerobot_jsonl_episode(self, info: _EpisodeInfo) -> dict:
+        if isinstance(info, lerobot_v3_rtc.V3EpisodeInfo):
+            return lerobot_v3_rtc.read_episode(info, backend=self.daimon_video_backend, image_size=self.image_size)
         data = self._load_lerobot_jsonl_episode_metadata(info)
         data.update(self._video_paths(info.path.parent))
         if self.daimon_video_backend == "episode_cache":

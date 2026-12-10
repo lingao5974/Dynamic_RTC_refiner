@@ -19,7 +19,9 @@ description: Maintain FTP1 v17 tactile VLA training, normalization, staged denoi
 
 ## 数据与动作约定
 
-当前 VLA RTC 入口使用 `DaimonTactileRTCDataset`，读取原始增强 episode 的 `robot_change.csv`、`sync_index.csv`、相机视频和左右 `defm_change.mp4`。每 3 个 90 Hz 原始机器人帧采一个 30 Hz 帧，触觉增强视频按机器人 CSV 行对齐。归一化与训练必须选择相同的数据、动作布局和单位。
+当前 VLA RTC 入口使用 `DaimonTactileRTCDataset`，支持原始增强 episode 和 LeRobot v3 根目录。原始目录读取 `robot_change.csv`、`sync_index.csv`、相机视频和左右 `defm_change.mp4`，每 3 个 90 Hz 原始机器人帧采一个 30 Hz 帧，触觉增强视频按机器人 CSV 行对齐。归一化与训练必须选择相同的数据、动作布局和单位。
+
+LeRobot v3 读取逻辑在 `src/openpi/lerobot_v3_rtc.py`：必须按 `meta/episodes` 的每条 episode 记录拆分数据，即使多个 episode 共享同一个 Parquet 或视频文件。按 episode_index 过滤行，校验连续 frame_index；从每行三个原生子帧中取第 0 帧。相机使用 30 Hz 起始偏移，左右增强触觉使用各自 90 Hz 起始偏移，不能把文件内全局帧号误当 episode 内帧号。episode_cache 只解码本轨迹，并相应转成本地帧索引。接触标签保留 0/1，末尾动作 padding 不计损失；train/val 按真实 episode 划分，不能按 Parquet 文件切分。
 
 默认 action_dim=120；训练六关节、夹爪、两侧接触共 9 个槽。夹爪槽 92，接触槽 118/119。机器人动作反归一化后是相对 chunk 起点 state 的累计变化量；接触保持 0/1，不减 state。`joint_gripper_actions[:,6]` 已加回起点夹爪值，不能重复相加。
 

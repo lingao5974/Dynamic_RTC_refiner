@@ -20,10 +20,10 @@ uv run --locked python scripts/install_transformers.py
 
 ## 训练 VLA
 
-VLA 的 RTC 入口读取增强后的原始 episode。每条轨迹包含 `robot_change.csv`、`sync_index.csv`、两路相机视频和左右 `defm_change.mp4`。先计算与训练数据对应的归一化统计。
+VLA 的 RTC 入口支持增强后的原始 episode 和 LeRobot v3 数据集根目录。原始轨迹包含 `robot_change.csv`、`sync_index.csv`、两路相机视频和左右 `defm_change.mp4`。LeRobot v3 按 episode 元数据读取 Parquet 和共享视频的起始偏移，使用每行第 0 个 90 Hz 子帧作为 30 Hz 状态、动作与触觉。先计算与训练数据对应的归一化统计。
 
 ```bash
-DATA_DIR=/path/to/raw_episodes \
+DATA_DIR=/path/to/dataset \
 ASSETS_BASE_DIR=/path/to/norm_assets \
 bash scripts/compute_norm_stats.sh
 ```
@@ -31,7 +31,7 @@ bash scripts/compute_norm_stats.sh
 从已有 VLA 权重微调 30,000 步。
 
 ```bash
-DATA_DIR=/path/to/raw_episodes \
+DATA_DIR=/path/to/dataset \
 ASSETS_BASE_DIR=/path/to/norm_assets \
 PYTORCH_WEIGHT_PATH=/path/to/initial_vla_checkpoint \
 CHECKPOINT_BASE_DIR=/path/to/checkpoints \

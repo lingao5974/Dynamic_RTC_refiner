@@ -1,7 +1,7 @@
 """
-Lightweight FTP1 model loader for inference.
+Lightweight VLA model loader for inference.
 
-This module loads FTP1 from checkpoint without importing scripts (tyro/wandb),
+This module loads VLA from checkpoint without importing scripts (tyro/wandb),
 so it is safe to use inside Isaac Sim / Isaac Lab where typing_extensions may be shadowed.
 """
 
@@ -14,8 +14,8 @@ import safetensors
 import safetensors.torch
 import torch
 
-import openpi.models_pytorch.ftp1_model_config as ftp1_model_config
-import openpi.models_pytorch.ftp1_pytorch
+import openpi.models_pytorch.vla_model_config as vla_model_config
+import openpi.models_pytorch.vla_pytorch
 
 _SKIP_CHECKPOINT_KEYS = {
     "paligemma_with_expert.gemma_expert.lm_head.weight",
@@ -34,13 +34,13 @@ def _unwrap_compile_model(model: torch.nn.Module) -> torch.nn.Module:
 def _filter_checkpoint_state_dict(
     checkpoint_state_dict: dict[str, torch.Tensor],
 ) -> dict[str, torch.Tensor]:
-    """Drop checkpoint tensors that are intentionally not loaded into FTP1 inference models."""
+    """Drop checkpoint tensors that are intentionally not loaded into VLA inference models."""
     filtered_state_dict = {
         key: value for key, value in checkpoint_state_dict.items() if key not in _SKIP_CHECKPOINT_KEYS
     }
     skipped_keys = sorted(set(checkpoint_state_dict) - set(filtered_state_dict))
     if skipped_keys:
-        logging.info(f"Skipping checkpoint keys during FTP1 load: {skipped_keys}")
+        logging.info(f"Skipping checkpoint keys during VLA load: {skipped_keys}")
     return filtered_state_dict
 
 
@@ -103,12 +103,12 @@ def _pop_state_dict_prefix(
     return extracted_state_dict
 
 
-def _load_ftp1_model_weights(
+def _load_vla_model_weights(
     model: torch.nn.Module,
     ckpt_dir: pathlib.Path,
     device: str | torch.device = "cuda",
 ) -> None:
-    """Load FTP1 model weights from checkpoint directory (safetensors + hpt_tokenizer)."""
+    """Load VLA model weights from checkpoint directory (safetensors + hpt_tokenizer)."""
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
         gc.collect()
@@ -190,16 +190,16 @@ def _load_ftp1_model_weights(
             )
 
 
-def load_ftp1_model(
+def load_vla_model(
     checkpoint_dir: pathlib.Path,
     tactile_input_config_file: str | None = None,
     device: str | torch.device = "cuda",
 ):
-    """Load FTP1 model from checkpoint directory (no tyro/wandb/scripts dependency).
+    """Load VLA model from checkpoint directory (no tyro/wandb/scripts dependency).
 
     Returns:
-        model: FTP1 PyTorch model
-        model_config: FTP1ModelConfig instance
+        model: VLA PyTorch model
+        model_config: VLAModelConfig instance
         ckpt_dir: pathlib.Path of the checkpoint step directory used
     """
     checkpoint_dir = pathlib.Path(checkpoint_dir)
@@ -242,39 +242,39 @@ def load_ftp1_model(
         tokenizer_config_dict.pop("group_area_encoding", None)
         tokenizer_config_dict.pop("use_shared_chunk", None)
         tokenizer_config_dict["load_t3_pretrained_checkpoint"] = False
-        tokenizer_config_dict = ftp1_model_config.filter_dataclass_config_kwargs(
-            ftp1_model_config.FTP1TactileTokenizerConfig,
+        tokenizer_config_dict = vla_model_config.filter_dataclass_config_kwargs(
+            vla_model_config.VLATactileTokenizerConfig,
             tokenizer_config_dict,
-            context="FTP1TactileTokenizerConfig",
+            context="VLATactileTokenizerConfig",
         )
-        model_config_dict["tactile_tokenizer_config"] = ftp1_model_config.FTP1TactileTokenizerConfig(
+        model_config_dict["tactile_tokenizer_config"] = vla_model_config.VLATactileTokenizerConfig(
             **tokenizer_config_dict
         )
         logging.info(
             "Inference load disables tactile tokenizer T3-pretrained bootstrap; "
             "checkpoint tokenizer weights will be loaded directly."
         )
-    model_config_dict = ftp1_model_config.filter_dataclass_config_kwargs(
-        ftp1_model_config.FTP1ModelConfig,
+    model_config_dict = vla_model_config.filter_dataclass_config_kwargs(
+        vla_model_config.VLAModelConfig,
         model_config_dict,
-        context="FTP1ModelConfig",
+        context="VLAModelConfig",
     )
-    if "future_tactile_prediction" in model_config_dict and hasattr(ftp1_model_config, "FutureTactilePredictionConfig"):
+    if "future_tactile_prediction" in model_config_dict and hasattr(vla_model_config, "FutureTactilePredictionConfig"):
         future_tactile_cfg = model_config_dict["future_tactile_prediction"]
         if isinstance(future_tactile_cfg, dict):
             future_tactile_cfg = dict(future_tactile_cfg)
             if "branch_mode" in future_tactile_cfg and "attention_fusion" not in future_tactile_cfg:
                 future_tactile_cfg["attention_fusion"] = future_tactile_cfg.pop("branch_mode") == "attention_fusion"
-            model_config_dict["future_tactile_prediction"] = ftp1_model_config.FutureTactilePredictionConfig(
+            model_config_dict["future_tactile_prediction"] = vla_model_config.FutureTactilePredictionConfig(
                 **future_tactile_cfg
             )
 
-    model_config = ftp1_model_config.FTP1ModelConfig(**model_config_dict)
-    model = openpi.models_pytorch.ftp1_pytorch.FTP1Pytorch(model_config).to(device)
+    model_config = vla_model_config.VLAModelConfig(**model_config_dict)
+    model = openpi.models_pytorch.vla_pytorch.VLAPytorch(model_config).to(device)
 
-    logging.info(f"Created FTP1 model from checkpoint at {ckpt_dir}")
+    logging.info(f"Created VLA model from checkpoint at {ckpt_dir}")
     logging.info("Loading model weights from checkpoint...")
-    _load_ftp1_model_weights(model, ckpt_dir, device)
+    _load_vla_model_weights(model, ckpt_dir, device)
     logging.info(f"Model weights loaded successfully from checkpoint at {ckpt_dir}")
 
     return model, model_config, ckpt_dir

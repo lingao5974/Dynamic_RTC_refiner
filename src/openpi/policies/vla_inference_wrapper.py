@@ -1,7 +1,7 @@
 """
-FTP1 Inference Wrapper
+VLA Inference Wrapper
 
-This module provides a wrapper class for FTP1 model inference, handling:
+This module provides a wrapper class for VLA model inference, handling:
 1. Model loading from checkpoint
 2. Input normalization (images, state, tactile)
 3. Output denormalization (actions)
@@ -39,7 +39,7 @@ INPUT FORMAT SPECIFICATION
    supplementary joints).
 
    Shape: (T, state_dim) where:
-   - T: Number of history time steps (1 is standard; FTP1 defaults to
+   - T: Number of history time steps (1 is standard; VLA defaults to
      `disable_history=True`, so only the current state is consumed).
    - state_dim: Equal to the model's `action_dim` (see below).
 
@@ -49,13 +49,13 @@ INPUT FORMAT SPECIFICATION
    single number. Use `wrapper.get_state_dim()` to read it from the loaded
    model. A common value is:
 
-   FTP1 default (dual-arm + head + reserved):
+   VLA default (dual-arm + head + reserved):
        state_dim = 2 * single_arm_action_rep_dim + 9 + reserved_action_dim
                  = 2 * (9 + 7 + 32) + 9 + 15
                  = 2 * 48 + 9 + 15
                  = 120
 
-       Canonical layout (matches `ftp1_action_groups.get_ftp1_action_group_slices`):
+       Canonical layout (matches `vla_action_groups.get_vla_action_group_slices`):
        - [  0:  3]  right wrist position (xyz)
        - [  3:  9]  right wrist rotation (6D)          → [0:9]    right wrist pose9d
        - [  9: 16]  right arm joints                   (7 DoF, padded to 32)
@@ -69,10 +69,10 @@ INPUT FORMAT SPECIFICATION
        - [105:120]  supplementary joints               (reserved, up to 15 DoF)
 
    Important — hand DoF < 32 handling:
-   - FTP1 reserves 32 canonical hand slots (`FTP1_SINGLE_HAND_JOINT_DIM = 32`).
+   - VLA reserves 32 canonical hand slots (`VLA_SINGLE_HAND_JOINT_DIM = 32`).
      Robots with fewer hand DoFs (e.g., Sharpa with 22) still emit 32-slot
      vectors: `dataset_zarr.py` builds them via
-         state[:, 9 + FTP1_SINGLE_ARM_JOINT_DIM + hand_idx] = joints
+         state[:, 9 + VLA_SINGLE_ARM_JOINT_DIM + hand_idx] = joints
      i.e., slots start at offset 16 (after the 9-dim wrist and 7-dim arm block)
      and are written at the per-robot `hand_joints_idx` positions. Unused slots
      stay zero.
@@ -163,13 +163,13 @@ OUTPUT FORMAT
 
 action: np.ndarray
    Shape: (action_horizon, action_dim)
-   - action_horizon: Number of future action steps. FTP1 default is 30
-     (`FTP1_ACTION_HORIZON`). Use `wrapper.get_action_horizon()` to read it.
+   - action_horizon: Number of future action steps. VLA default is 30
+     (`VLA_ACTION_HORIZON`). Use `wrapper.get_action_horizon()` to read it.
    - action_dim: Same as state_dim; use `wrapper.get_action_dim()`.
 
    dtype: float32, RAW SCALE (denormalized)
 
-   Action structure (FTP1 default, action_dim=120; same layout as state):
+   Action structure (VLA default, action_dim=120; same layout as state):
    - [  0:  9]  right wrist action pose9d
    - [  9: 16]  right arm joint action                (7 DoF, padded to 32)
    - [ 16: 48]  right hand joint action               (32-slot canonical vector)
@@ -192,16 +192,16 @@ action: np.ndarray
      gripper state after this wrapper denormalizes the model output.
      All supplementary force slots are inactive and remain zero.
    - For a programmatic layout lookup, see
-     `openpi.ftp1_action_groups.get_ftp1_action_group_slices`.
+     `openpi.vla_action_groups.get_vla_action_group_slices`.
 
 USAGE EXAMPLE
 ================================================================================
 
-    from openpi.policies import FTP1InferenceWrapper
+    from openpi.policies import VLAInferenceWrapper
     import numpy as np
 
     # Initialize wrapper
-    wrapper = FTP1InferenceWrapper(
+    wrapper = VLAInferenceWrapper(
         checkpoint_dir="/path/to/checkpoint/7999",
         domain_name="FreeTacMan_Train",  # Must match a folder in checkpoint/normalization/
         device="cuda",
@@ -213,7 +213,7 @@ USAGE EXAMPLE
         "camera_ego_rgb_0": np.random.randint(0, 255, (224, 224, 3), dtype=np.uint8),
         "right_wrist_camera_rgb_0": np.random.randint(0, 255, (224, 224, 3), dtype=np.uint8),
     }
-    state_dim = wrapper.get_state_dim()  # e.g., 120 for FTP1
+    state_dim = wrapper.get_state_dim()  # e.g., 120 for VLA
     state = np.random.randn(1, state_dim).astype(np.float32)
     prompt = "pick up the red cube"
 
@@ -234,7 +234,7 @@ USAGE EXAMPLE
         tactile_sensors=tactile_sensors,
     )
 
-    # Shape: (action_horizon, action_dim), e.g., (30, 120) for FTP1 default.
+    # Shape: (action_horizon, action_dim), e.g., (30, 120) for VLA default.
     print(f"Action shape: {action.shape}")
     print(f"Action range: [{action.min():.3f}, {action.max():.3f}]")
 
@@ -321,15 +321,15 @@ def norm_stats_from_jsonable(data: dict) -> dict:
     return result
 
 
-class FTP1InferenceWrapper:
-    """Wrapper for FTP1 model inference with normalization handling.
+class VLAInferenceWrapper:
+    """Wrapper for VLA model inference with normalization handling.
 
-    This class loads a trained FTP1 model from a checkpoint directory and
+    This class loads a trained VLA model from a checkpoint directory and
     handles input normalization and output denormalization automatically.
 
     Attributes:
-        model: The loaded FTP1Pytorch model instance.
-        model_config: The FTP1ModelConfig used to create the model.
+        model: The loaded VLAPytorch model instance.
+        model_config: The VLAModelConfig used to create the model.
         domain_name: The domain name used for normalization statistics.
         device: The device (cuda/cpu) the model is loaded on.
     """
@@ -343,7 +343,7 @@ class FTP1InferenceWrapper:
         num_inference_steps: int = 10,
         skip_normalization: bool = False,
     ):
-        """Initialize the FTP1 inference wrapper.
+        """Initialize the VLA inference wrapper.
 
         Args:
             checkpoint_dir: Path to the checkpoint directory (step directory).
@@ -385,7 +385,7 @@ class FTP1InferenceWrapper:
             self._load_norm_stats()
         self._load_tokenizer()
 
-        logger.info("FTP1InferenceWrapper initialized successfully")
+        logger.info("VLAInferenceWrapper initialized successfully")
         logger.info(f"  Checkpoint: {self.ckpt_dir}")
         logger.info(f"  Domain: {self.domain_name}")
         logger.info(f"  Device: {self.device}")
@@ -393,12 +393,12 @@ class FTP1InferenceWrapper:
         logger.info(f"  Skip normalization: {self.skip_normalization}")
 
     def _load_model(self) -> None:
-        """Load the FTP1 model from checkpoint (via openpi load_utils to avoid tyro/Isaac typing_extensions conflict)."""
-        from openpi.policies.ftp1_load_utils import load_ftp1_model
+        """Load the VLA model from checkpoint (via openpi load_utils to avoid tyro/Isaac typing_extensions conflict)."""
+        from openpi.policies.vla_load_utils import load_vla_model
 
-        logger.info(f"Loading FTP1 model from {self.checkpoint_dir}")
+        logger.info(f"Loading VLA model from {self.checkpoint_dir}")
 
-        self.model, self.model_config, self.ckpt_dir = load_ftp1_model(
+        self.model, self.model_config, self.ckpt_dir = load_vla_model(
             checkpoint_dir=self.checkpoint_dir,
             tactile_input_config_file=self.tactile_input_config_file,
             device=str(self.device),
@@ -1192,11 +1192,11 @@ class FTP1InferenceWrapper:
             np.ndarray: Predicted actions in RAW SCALE (denormalized).
                 - Shape: (action_horizon, action_dim), where ``action_dim`` matches
                   ``config.action_dim`` (for example 120).
-                - action_horizon: ``config.action_horizon`` (FTP1 default 30).
+                - action_horizon: ``config.action_horizon`` (VLA default 30).
                 - dtype: float32
 
         Example:
-            >>> wrapper = FTP1InferenceWrapper(
+            >>> wrapper = VLAInferenceWrapper(
             ...     checkpoint_dir="/path/to/ckpt/7999",
             ...     domain_name="FreeTacMan_Train",
             ... )
@@ -1258,7 +1258,7 @@ class FTP1InferenceWrapper:
 
         # Log timing breakdown (print each on its own line, not overwritten by progress bar)
         print(
-            f"[FTP1Wrapper] build_obs={timings['build_observation'] * 1000:.1f}ms, "
+            f"[VLAWrapper] build_obs={timings['build_observation'] * 1000:.1f}ms, "
             f"sample_actions={timings['sample_actions'] * 1000:.1f}ms, "
             f"to_numpy={timings['to_numpy'] * 1000:.1f}ms, "
             f"denorm={timings['denormalize'] * 1000:.1f}ms (skip={self.skip_normalization})",

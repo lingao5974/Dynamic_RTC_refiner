@@ -1,13 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="850" viewBox="0 0 1120 850"
      role="img" aria-labelledby="title desc" xml:lang="zh-CN">
-  <title id="title">FTP1 v17 · 分段去噪与夹爪控制</title>
+  <title id="title">Dynamic RTC Refiner · 分段去噪与夹爪控制</title>
   <desc id="desc">共享动作 DiT 的十个 Euler 步中，前六步关闭触觉，后四步读取触觉 K/V。
   RTC 从缓存的 x(0.4) 重算后四步，前台持续下发，在首个未下发帧对齐后缀。
-  独立的 FS 网络用冻结 VLM 和左右触觉特征训练，输出一个 90 Hz 子帧的完整位移。</desc>
+  独立夹爪网络用冻结 VLM 和左右触觉特征训练，输出一个 90 Hz 子帧的完整位移。</desc>
   <defs>
     <style>
-      text { font-family: Inter, "Noto Sans CJK SC", "Microsoft YaHei", "PingFang SC", "Droid Sans Fallback", sans-serif; fill: #172942; }
-      .title { font-size: 36px; font-weight: 700; }
+      text { font-family: "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; fill: #172942; }
+      .title { font-size: 32px; font-weight: 700; }
       .section { font-size: 25px; font-weight: 700; }
       .label { font-size: 19px; font-weight: 600; }
       .body { font-size: 17px; }
@@ -28,9 +28,9 @@
   <rect width="1120" height="850" fill="#fff"/>
 
   <g id="heading">
-    <text x="40" y="55" class="title blue">FTP1 v17</text>
-    <path d="M243 25 V59" class="rule"/>
-    <text x="268" y="55" class="title">分段去噪与夹爪控制</text>
+    <text x="40" y="55" class="title blue">Dynamic RTC Refiner</text>
+    <path d="M450 25 V59" class="rule"/>
+    <text x="475" y="55" class="title">分段去噪与夹爪控制</text>
     <path d="M40 85 H1080" class="rule"/>
   </g>
 
@@ -109,7 +109,7 @@
   </g>
 
   <g id="fs-native-training">
-    <text x="40" y="639" class="section">FS 夹爪训练</text>
+    <text x="40" y="639" class="section">独立夹爪训练</text>
     <text x="1080" y="637" text-anchor="end" class="label teal">90 Hz</text>
     <path d="M40 655 H1080" class="rule"/>
     <g class="body">

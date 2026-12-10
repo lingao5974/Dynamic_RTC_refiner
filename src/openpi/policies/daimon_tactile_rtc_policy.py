@@ -6,10 +6,10 @@ import numpy as np
 from openpi_client import base_policy
 
 from openpi.daimon_action_layout import get_daimon_contact_layout_indices
-from openpi.daimon_action_layout import get_daimon_ftp1_layout_indices
+from openpi.daimon_action_layout import get_daimon_vla_layout_indices
 
 
-class FTP1DaimonTactileRTCPolicy(base_policy.BasePolicy):
+class VLADaimonTactileRTCPolicy(base_policy.BasePolicy):
     def __init__(self, wrapper, *, single_arm_action_rep_dim=48, gripper_repair=False):
         self._gripper_repair = gripper_repair
         self._wrapper = wrapper
@@ -36,7 +36,7 @@ class FTP1DaimonTactileRTCPolicy(base_policy.BasePolicy):
             isinstance(index, bool | np.bool_) or not isinstance(index, int | np.integer) or not 0 <= index < horizon
         ):
             raise ValueError(f"index must be an integer in [0, {horizon})")
-        joints, gripper = get_daimon_ftp1_layout_indices(self._single_arm_action_rep_dim, arm_side="left")
+        joints, gripper = get_daimon_vla_layout_indices(self._single_arm_action_rep_dim, arm_side="left")
         robot_slots = [*joints, *gripper]
         contact_slots = get_daimon_contact_layout_indices(dim)
         active_slots = np.zeros(dim, dtype=bool)

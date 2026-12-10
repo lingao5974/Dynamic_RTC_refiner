@@ -5,13 +5,13 @@ from __future__ import annotations
 import numpy as np
 
 from openpi.daimon_action_layout import get_daimon_contact_layout_indices
-from openpi.daimon_action_layout import get_daimon_ftp1_layout_indices
+from openpi.daimon_action_layout import get_daimon_vla_layout_indices
 
 
 def compute_rtc_metric_stats(initial, updated, target, mask, *, single_arm_action_rep_dim=48, stale=None):
     """Compare initial/updated plans on exactly the same supervised postfix."""
     mask = np.asarray(mask, dtype=bool)
-    joints, gripper = get_daimon_ftp1_layout_indices(single_arm_action_rep_dim)
+    joints, gripper = get_daimon_vla_layout_indices(single_arm_action_rep_dim)
     stats = {}
 
     def add(name, numerator, denominator, kind="ratio"):

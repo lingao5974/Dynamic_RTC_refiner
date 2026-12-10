@@ -8,12 +8,12 @@ import safetensors.torch
 import torch
 import torch.nn as nn
 
-from openpi.models_pytorch.ftp1_model_config import FTP1TactileTokenizerConfig
 from openpi.models_pytorch.model_utils import get_safe_dtype
 from openpi.models_pytorch.t3_tactile_encoder import T3SharedChunkConfig
 from openpi.models_pytorch.t3_tactile_encoder import T3TactileEncoderConfig
 from openpi.models_pytorch.t3_tactile_encoder import TransformerTrunk
 from openpi.models_pytorch.t3_tactile_encoder import ViTEncoder
+from openpi.models_pytorch.vla_model_config import VLATactileTokenizerConfig
 from openpi.tactile_identity import build_tactile_sensor_type_shape_key_from_config
 from openpi.tactile_identity import canonicalize_tactile_encoder_type
 from openpi.tactile_identity import canonicalize_tactile_sensor_name
@@ -24,7 +24,7 @@ from openpi.tactile_identity import get_tactile_encoder_shape_from_data_shape
 class FourierStateEncoder(nn.Module):
     """把连续状态向量编码成 transformer token 维度的 MLP 编码器。
 
-    FTP1 里的 state 可能是机器人关节、末端位姿、触觉标量等连续值。直接用线性层处理连续值时，
+    VLA 里的 state 可能是机器人关节、末端位姿、触觉标量等连续值。直接用线性层处理连续值时，
     高频/周期性变化不容易表达，所以这里先对每个维度做 sin/cos Fourier encoding，
     再把原始 state 和 Fourier 特征拼起来送入 MLP。
     """
@@ -337,7 +337,7 @@ class SharedImageChunkEncoder(nn.Module):
 
         # 图像触觉先由每个 sensor 自己的 ViTEncoder 提取 patch token；
         # 然后统一进入 shared_chunk_encoder 做跨 sensor 共享的二阶段汇聚。
-        # 最后 image_proj 把 T3 的 embed_dim 映射到 FTP1 action/tactile expert 使用的 token_dim。
+        # 最后 image_proj 把 T3 的 embed_dim 映射到 VLA action/tactile expert 使用的 token_dim。
         # For shared_chunk_encoder, we use a generic name since it's shared across all sensors
         # The pretrained checkpoint loading for shared_chunk is not implemented yet
         # (T3 pretrained checkpoints are for individual sensor encoders, not shared chunk)
@@ -499,7 +499,7 @@ class TactileDataEncoder(nn.Module):
             encoder_type: Type of encoder ('binary', 'state', 'image', 'matrix')
             data_shape: Shape of D (e.g., (72,), (1,), (224, 224, 3))
             token_dim: Output token dimension
-            tokenizer_config: FTP1TactileTokenizerConfig for encoder parameters
+            tokenizer_config: VLATactileTokenizerConfig for encoder parameters
             image_encoder_config: T3TactileEncoderConfig for image encoder (uses default if None)
         """
         super().__init__()
@@ -508,7 +508,7 @@ class TactileDataEncoder(nn.Module):
         self.encoder_type = encoder_type
         self.data_shape = data_shape
         self.token_dim = token_dim
-        self.tokenizer_config = tokenizer_config if tokenizer_config is not None else FTP1TactileTokenizerConfig()
+        self.tokenizer_config = tokenizer_config if tokenizer_config is not None else VLATactileTokenizerConfig()
         self.load_t3_pretrained_checkpoint = self.tokenizer_config.load_t3_pretrained_checkpoint
         self.cache_t3_pretrained_checkpoint_dir = self.tokenizer_config.cache_t3_pretrained_checkpoint_dir
 
@@ -517,7 +517,7 @@ class TactileDataEncoder(nn.Module):
         # state: 连续向量，例如力/扭矩/低维传感器读数；
         # matrix: 小矩阵，例如触觉阵列；
         # image: GelSight/DIGIT 这类图像触觉。
-        # FTP1HptTactileEncoder 会按 sensor + type + shape 复用这些 encoder。
+        # VLAHptTactileEncoder 会按 sensor + type + shape 复用这些 encoder。
         # Use default config if not provided
         if image_encoder_config is None:
             image_encoder_config = T3TactileEncoderConfig()
@@ -563,7 +563,7 @@ class TactileDataEncoder(nn.Module):
             )
         elif self.encoder_type == "image":
             # 图像触觉使用轻量 ViT 提取 patch tokens。
-            # 注意：这里先不直接压成 FTP1 token，后续会交给 SharedImageChunkEncoder 取 CLS 并投影。
+            # 注意：这里先不直接压成 VLA token，后续会交给 SharedImageChunkEncoder 取 CLS 并投影。
             # D is image shape: (H, W) or (H, W, 3) or (3, H, W) or (1, H, W) or (H, W, 1)
             # Lightweight Vision Transformer (similar to SigLIP but much smaller)
             if len(data_shape) == 2:
@@ -658,7 +658,7 @@ class TactileDataEncoder(nn.Module):
 
             # 图像触觉暂时保留完整 patch 序列，返回给上层共享 chunk encoder。
             # 这样不同图像传感器可以先用各自 ViT，再共享同一个 chunk 汇聚模块。
-            # Image tactile always uses the shared chunk encoder in FTP1HptTactileEncoder.
+            # Image tactile always uses the shared chunk encoder in VLAHptTactileEncoder.
             # Reshape: (B*T*N, num_patches + 1, embed_dim) -> (B, T, N, num_patches + 1, embed_dim)
             tokens = tokens_flat.reshape(B, T, N, -1, self.image_encoder_config.encoder_embed_dim)
         elif self.encoder_type == "matrix":
@@ -686,8 +686,8 @@ class TactileDataEncoder(nn.Module):
         return tokens
 
 
-class FTP1HptTactileEncoder(nn.Module):
-    """FTP1 触觉总入口：把异构触觉数据整理成固定长度 tactile token 序列。
+class VLAHptTactileEncoder(nn.Module):
+    """VLA 触觉总入口：把异构触觉数据整理成固定长度 tactile token 序列。
 
     这个模块解决两个问题：
     1. 不同 domain/sensor 的触觉数据形状不同，需要选择对应 tokenizer 编码；
@@ -749,7 +749,7 @@ class FTP1HptTactileEncoder(nn.Module):
             # Freeze shared chunk encoder (t3_chunk) if frozen_shared_chunk is True
             # Note: Only freeze shared_chunk_encoder, not image_proj
             if self.tokenizer_config.frozen_shared_chunk:
-                # 冻结的是 T3 shared chunk 主体，image_proj 仍保持可训练，用来适配 FTP1 token_dim。
+                # 冻结的是 T3 shared chunk 主体，image_proj 仍保持可训练，用来适配 VLA token_dim。
                 for param in self.shared_image_chunk_encoder.shared_chunk_encoder.parameters():
                     param.requires_grad = False
 
@@ -1266,11 +1266,11 @@ class FTP1HptTactileEncoder(nn.Module):
         return loaded_count, len(missing_keys)
 
 
-class FakeFTP1HptTactileEncoder(nn.Module):
+class FakeVLAHptTactileEncoder(nn.Module):
     """用于调试/占位的假触觉 encoder。
 
     它不读取真实触觉数据，只返回固定数量的零 token 和全 True mask。
-    适合快速检查 FTP1 主干流程是否能跑通；不能用于真实训练或评估触觉能力。
+    适合快速检查 VLA 主干流程是否能跑通；不能用于真实训练或评估触觉能力。
     """
 
     def __init__(self, config):

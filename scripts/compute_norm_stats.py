@@ -41,7 +41,7 @@ def _dataset_stats(dataset: DaimonLeRobotDataset, split_name: str, batch_size: i
     这里的 steps_per_epoch 只是根据样本数和 batch size 粗略估算的训练步数：
     - len(dataset)：30Hz 采样后的样本数；
     - dataset.n_episodes：episode/trajectory 数量；
-    - dataset.domain_name：当前固定为 daimon，保持和 FTP1 多 domain 统计格式一致。
+    - dataset.domain_name：当前固定为 daimon，保持和 VLA 多 domain 统计格式一致。
 
     注意：这个函数不真正构造 DataLoader，也不读取全部视频帧，只读取 dataset
     初始化阶段已经统计好的 episode 信息，所以开销很小。
@@ -96,12 +96,13 @@ def main() -> None:
     # 原始 openpi.training.config 会引入较多训练依赖，例如 etils/jax 等；用户当前环境
     # 主要只需要对 daimon LeRobot-style 数据算归一化，因此这里用 argparse + SimpleNamespace
     # 手动拼出 DaimonLeRobotDataset 需要的最小配置，避免因为训练栈依赖没装全而卡住。
-    parser = argparse.ArgumentParser("Compute daimon FTP1 norm stats without importing openpi.training.config.")
+    parser = argparse.ArgumentParser("Compute daimon VLA norm stats without importing openpi.training.config.")
 
     # 数据和输出位置：
-    # - repo_id 会成为 assets 下的子目录名，默认输出到 assets_base_dir/ftp1/daimon。
+    # - repo_id 会成为 assets 下的子目录名，默认输出到 assets_base_dir/vla/daimon。
     # - data_dir 指向原始 daimon episode 目录，不经过 zarr 转换。
     parser.add_argument("--repo_id", default="daimon_joint_gripper_relative_no_force_v1")
+    parser.add_argument("--config_name", default="dynamic_rtc_refiner")
     parser.add_argument("--data_dir", default="data")
     parser.add_argument("--data_dirs", nargs="*", default=None)
     parser.add_argument("--assets_base_dir", default="assets")
@@ -122,9 +123,9 @@ def main() -> None:
     parser.add_argument("--lerobot_video_tolerance_s", type=float, default=0.02)
     parser.add_argument("--lerobot_video_backend", default="")
 
-    # FTP1 动作空间相关参数：
+    # VLA 动作空间相关参数：
     # action_horizon 是模型一次预测的未来动作步数；state 使用 6 关节 + 连续 gripper，
-    # action 只包含 6 关节 + 连续 gripper；模型仍保持 120D FTP1 布局。
+    # action 只包含 6 关节 + 连续 gripper；模型仍保持 120D VLA 布局。
     parser.add_argument("--action_horizon", type=int, default=30)
     parser.add_argument("--single_arm_action_rep_dim", type=int, default=48)
     parser.add_argument("--reserved_action_dim", type=int, default=15)
@@ -149,10 +150,10 @@ def main() -> None:
     explicit_data_dirs = [str(path) for path in args.data_dirs] if args.data_dirs else []
     primary_data_dir = explicit_data_dirs[0] if explicit_data_dirs else str(args.data_dir)
 
-    # 训练脚本约定 FTP1 资产目录形如：
-    #   <assets_base_dir>/ftp1/<repo_id>/
+    # 训练脚本约定 VLA 资产目录形如：
+    #   <assets_base_dir>/vla/<repo_id>/
     # 该目录会放归一化统计、触觉输入配置、action group 统计和参数快照。
-    assets_dirs = pathlib.Path(args.assets_base_dir) / "ftp1"
+    assets_dirs = pathlib.Path(args.assets_base_dir) / args.config_name
 
     # DaimonLeRobotDataset 期待的是 data_config 风格对象。这里用 SimpleNamespace
     # 模拟训练配置对象，只传它实际会访问的字段，避免引入完整训练配置系统。
@@ -228,17 +229,17 @@ def main() -> None:
 
     # 生成 tactile_input_config.json。
     #
-    # 这个文件告诉 FTP1 触觉 tokenizer 每个触觉输入分支的形状和 function area：
+    # 这个文件告诉 VLA 触觉 tokenizer 每个触觉输入分支的形状和 function area：
     # - left_left_defm  : shape = [6, 1, 224, 224, 3], function_areas = [0]
     # - left_right_defm : shape = [6, 1, 224, 224, 3], function_areas = [1]
     #
     # 这里的 6 是连续 30Hz subframe-0 历史时间维 T；1 是每侧当前占用一个触觉槽位 N。
-    # function area 在 daimon 里只是 FTP1 触觉 token 的位置编号，不代表严格的人手区域语义。
+    # function area 在 daimon 里只是 VLA 触觉 token 的位置编号，不代表严格的人手区域语义。
     train_dataset.generate_tactile_input_config()
 
     # 统计 action group 出现频率。
     #
-    # FTP1 的动作空间被划分成多个 group；daimon 目前只有 7 维机械臂/夹爪动作有效，
+    # VLA 的动作空间被划分成多个 group；daimon 目前只有 7 维机械臂/夹爪动作有效，
     # 其它预留维度由 action mask 屏蔽。这个统计会帮助训练脚本了解哪些 action group
     # 在数据里真实出现，避免把没有标注的预留槽位误当成有效监督。
     action_group_stats = train_dataset.generate_action_group_frequency_stats(

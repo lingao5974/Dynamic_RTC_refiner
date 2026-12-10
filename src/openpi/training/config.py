@@ -18,11 +18,11 @@ from openpi.daimon_action_layout import DAIMON_ACTION_LAYOUT_VERSION
 from openpi.daimon_action_layout import DAIMON_TACTILE_RTC_LAYOUT_VERSION
 import openpi.models.model as _model
 import openpi.models.tokenizer as _tokenizer
-from openpi.models_pytorch.ftp1_model_config import FTP1_ACTION_HORIZON
-from openpi.models_pytorch.ftp1_model_config import FTP1_RESERVED_ACTION_DIM
-from openpi.models_pytorch.ftp1_model_config import FTP1_SINGLE_ARM_ACTION_REP_DIM
-from openpi.models_pytorch.ftp1_model_config import FTP1_SINGLE_HAND_NUM_TACTILE_AREAS
-from openpi.models_pytorch.ftp1_model_config import FTP1ModelConfig
+from openpi.models_pytorch.vla_model_config import VLA_ACTION_HORIZON
+from openpi.models_pytorch.vla_model_config import VLA_RESERVED_ACTION_DIM
+from openpi.models_pytorch.vla_model_config import VLA_SINGLE_ARM_ACTION_REP_DIM
+from openpi.models_pytorch.vla_model_config import VLA_SINGLE_HAND_NUM_TACTILE_AREAS
+from openpi.models_pytorch.vla_model_config import VLAModelConfig
 import openpi.shared.download as _download
 import openpi.shared.normalize as _normalize
 import openpi.training.optimizer as _optimizer
@@ -173,13 +173,17 @@ class TrainConfig:
     # Defines the model config. Some attributes (action_dim, action_horizon, and max_token_len) are shared by all models
     # -- see BaseModelConfig. Specific model implementations (e.g., Pi0Config) inherit from BaseModelConfig and may
     # define additional attributes.
-    model: _model.BaseModelConfig = dataclasses.field(default_factory=FTP1ModelConfig)
+    model: _model.BaseModelConfig = dataclasses.field(default_factory=VLAModelConfig)
 
     # A weight loader can optionally load (possibly partial) weights from disk after the model is initialized.
     weight_loader: weight_loaders.WeightLoader = dataclasses.field(default_factory=weight_loaders.NoOpWeightLoader)
 
     # Optional path to a PyTorch checkpoint to load weights from.
     pytorch_weight_path: str | None = None
+
+    # Initialize only the image/language backbone; policy and tactile parameters
+    # keep their fresh initialization. Separate from loading a trained policy.
+    vlm_pretrained_path: str | None = None
 
     # If true and pytorch_weight_path is set, also load the optimizer state from the same
     # checkpoint directory. global_step is NOT restored (scheduler resets from step 0).
@@ -212,7 +216,7 @@ class TrainConfig:
     # This trades extra compute for lower memory usage. Can be toggled per experiment via CLI.
     gradient_checkpointing_enable: bool = True
 
-    # If true for FTP1 PyTorch training, freeze the PaliGemma VLM branch and train only
+    # If true for VLA PyTorch training, freeze the PaliGemma VLM branch and train only
     # the action/tactile side and small adaptation heads.
     freeze_vlm_branch: bool = False
 
@@ -299,6 +303,8 @@ class TrainConfig:
     def __post_init__(self) -> None:
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
+        if self.vlm_pretrained_path and (self.pytorch_weight_path or self.resume):
+            raise ValueError("vlm_pretrained_path cannot be combined with a task checkpoint or resume.")
         if self.domain_grad_probe_interval < 0:
             raise ValueError("domain_grad_probe_interval must be >= 0.")
         if self.val_num_workers is None:
@@ -325,9 +331,9 @@ class DaimonLeRobotDataConfig(DataConfig):
     lerobot_video_backend: str = ""
     use_episode_batch_sampler: bool = False
 
-    single_arm_action_rep_dim: int = FTP1_SINGLE_ARM_ACTION_REP_DIM
-    single_hand_num_tactile_areas: int = FTP1_SINGLE_HAND_NUM_TACTILE_AREAS
-    reserved_action_dim: int = FTP1_RESERVED_ACTION_DIM
+    single_arm_action_rep_dim: int = VLA_SINGLE_ARM_ACTION_REP_DIM
+    single_hand_num_tactile_areas: int = VLA_SINGLE_HAND_NUM_TACTILE_AREAS
+    reserved_action_dim: int = VLA_RESERVED_ACTION_DIM
     state_down_sample_steps: list[int] = dataclasses.field(default_factory=list)
     image_down_sample_steps: list[int] = dataclasses.field(default_factory=list)
     tactile_down_sample_steps: list[int] = dataclasses.field(default_factory=list)
@@ -404,7 +410,7 @@ class TransformDaimonLeRobotDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
-class FTP1TrainConfig(TrainConfig):
+class VLATrainConfig(TrainConfig):
     repo_id: str = tyro.MISSING
     log_interval: int = 500
     val_interval: int = 50000
@@ -434,9 +440,9 @@ class FTP1TrainConfig(TrainConfig):
     # right-arm-dim = 9dof-wrist-dim + hand-dim  (self.single_arm_action_rep_dim)
     # 9dof-head-dim = 9dof-wrist-dim             (9_dim)
     # total-dim = 2 * self.single_arm_action_rep_dim + 9
-    single_arm_action_rep_dim: int = FTP1_SINGLE_ARM_ACTION_REP_DIM  # defined in ftp1_model_config.py
-    single_hand_num_tactile_areas: int = FTP1_SINGLE_HAND_NUM_TACTILE_AREAS  # defined in ftp1_model_config.py
-    reserved_action_dim: int = FTP1_RESERVED_ACTION_DIM  # defined in ftp1_model_config.py
+    single_arm_action_rep_dim: int = VLA_SINGLE_ARM_ACTION_REP_DIM  # defined in vla_model_config.py
+    single_hand_num_tactile_areas: int = VLA_SINGLE_HAND_NUM_TACTILE_AREAS  # defined in vla_model_config.py
+    reserved_action_dim: int = VLA_RESERVED_ACTION_DIM  # defined in vla_model_config.py
     state_down_sample_steps: list[int] = dataclasses.field(default_factory=list)
     image_down_sample_steps: list[int] = dataclasses.field(default_factory=list)
     tactile_down_sample_steps: list[int] = dataclasses.field(default_factory=list)
@@ -575,18 +581,18 @@ class FTP1TrainConfig(TrainConfig):
         calculated_action_dim = 2 * self.single_arm_action_rep_dim + 9 + self.reserved_action_dim
         if self.model.action_dim != calculated_action_dim:
             model_updates["action_dim"] = calculated_action_dim
-        if isinstance(self.model, FTP1ModelConfig) and self.model.disable_history != self.disable_history:
+        if isinstance(self.model, VLAModelConfig) and self.model.disable_history != self.disable_history:
             model_updates["disable_history"] = self.disable_history
-        if isinstance(self.model, FTP1ModelConfig) and self.model.tactile_history_frames != self.tactile_history_frames:
+        if isinstance(self.model, VLAModelConfig) and self.model.tactile_history_frames != self.tactile_history_frames:
             model_updates["tactile_history_frames"] = self.tactile_history_frames
         if model_updates:
             object.__setattr__(self, "model", dataclasses.replace(self.model, **model_updates))
         self.model.set_single_hand_num_tactile_areas(self.single_hand_num_tactile_areas)
 
     def _validate_removed_training_modes(self) -> None:
-        """Reject legacy FTP1 training-mode fields removed from the master stack.
+        """Reject legacy VLA training-mode fields removed from the master stack.
 
-        The March 2026 expert-only cleanup removed several FTP1-specific training toggles.
+        The March 2026 expert-only cleanup removed several VLA-specific training toggles.
         Current CLI paths no longer expose them, but older programmatic config construction may
         still inject them onto the dataclass instance. Catch those cases with a helpful error.
         """
@@ -603,7 +609,7 @@ class FTP1TrainConfig(TrainConfig):
         details = ", ".join(f"{name}={value!r}" for name, value in sorted(legacy_fields.items()))
         guidance = " ".join(removed_fields[name] for name in sorted(legacy_fields))
         raise ValueError(
-            "Legacy FTP1 training-mode fields are no longer supported by the expert-only `master` stack: "
+            "Legacy VLA training-mode fields are no longer supported by the expert-only `master` stack: "
             f"{details}. {guidance}"
         )
 
@@ -620,19 +626,19 @@ class FTP1TrainConfig(TrainConfig):
         calculated_action_dim = 2 * self.single_arm_action_rep_dim + 9 + self.reserved_action_dim
         if self.model.action_dim != calculated_action_dim:
             model_updates["action_dim"] = calculated_action_dim
-        if isinstance(self.model, FTP1ModelConfig) and self.model.disable_history != self.disable_history:
+        if isinstance(self.model, VLAModelConfig) and self.model.disable_history != self.disable_history:
             model_updates["disable_history"] = self.disable_history
-        if isinstance(self.model, FTP1ModelConfig) and self.model.tactile_history_frames != self.tactile_history_frames:
+        if isinstance(self.model, VLAModelConfig) and self.model.tactile_history_frames != self.tactile_history_frames:
             model_updates["tactile_history_frames"] = self.tactile_history_frames
         # Set assets_dir from assets_base_dir if not already set
-        if isinstance(self.model, FTP1ModelConfig) and self.model.assets_dir is None:
+        if isinstance(self.model, VLAModelConfig) and self.model.assets_dir is None:
             model_updates["assets_dir"] = self.assets_base_dir
         # Apply model updates
         if model_updates:
             new_model = dataclasses.replace(self.model, **model_updates)
             object.__setattr__(self, "model", new_model)
         # Call finalize_config on model config if it has one
-        if isinstance(self.model, FTP1ModelConfig):
+        if isinstance(self.model, VLAModelConfig):
             self.model.finalize_config(assets_dir=self.assets_base_dir)
 
 
@@ -674,9 +680,9 @@ def get_norm_params_snapshot(config: "TrainConfig") -> dict | None:
     """Build a JSON-serializable dict of params that must match between compute_norm_stats and training.
 
     Used to save in the normalization folder and validate at trainer startup.
-    Returns None for non-FTP1 configs.
+    Returns None for non-VLA configs.
     """
-    if not isinstance(config, FTP1TrainConfig):
+    if not isinstance(config, VLATrainConfig):
         return None
     out = {}
     for key in NORM_PARAMS_SNAPSHOT_KEYS:
@@ -729,7 +735,9 @@ def check_norm_params_snapshot_matches(
 
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
-    FTP1TrainConfig(name="ftp1", model=FTP1ModelConfig(action_horizon=FTP1_ACTION_HORIZON), num_train_steps=30_000),
+    VLATrainConfig(
+        name="dynamic_rtc_refiner", model=VLAModelConfig(action_horizon=VLA_ACTION_HORIZON), num_train_steps=30_000
+    ),
 ]
 
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
@@ -737,17 +745,18 @@ if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
 _CONFIGS_DICT = {config.name: config for config in _CONFIGS}
 
 
-def cli(args: list[str] | None = None) -> FTP1TrainConfig:
-    # Tyro's overridable-config menu requires two presets. Keep the existing
-    # "ftp1" command syntax without retaining unrelated model presets.
+def cli(args: list[str] | None = None) -> VLATrainConfig:
+    # Tyro's overridable-config menu requires two presets. Parse this single
+    # dataclass directly and keep previous config names as compatibility aliases.
     args = list(sys.argv[1:] if args is None else args)
-    if args and args[0] == "ftp1":
-        args.pop(0)
-    return tyro.cli(FTP1TrainConfig, default=get_config("ftp1"), args=args)
+    name = args.pop(0) if args and args[0] in {"dynamic_rtc_refiner", "vla", "ftp1"} else "dynamic_rtc_refiner"
+    return tyro.cli(VLATrainConfig, default=get_config(name), args=args)
 
 
 def get_config(config_name: str) -> TrainConfig:
     """Get a config by name."""
+    if config_name in {"vla", "ftp1"}:
+        return dataclasses.replace(_CONFIGS_DICT["dynamic_rtc_refiner"], name=config_name)
     if config_name not in _CONFIGS_DICT:
         closest = difflib.get_close_matches(config_name, _CONFIGS_DICT.keys(), n=1, cutoff=0.0)
         closest_str = f" Did you mean '{closest[0]}'? " if closest else ""

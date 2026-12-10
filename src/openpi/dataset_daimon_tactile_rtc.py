@@ -15,7 +15,7 @@ from openpi import lerobot_v3_rtc
 from openpi.daimon_action_layout import DAIMON_CONTACT_COLUMNS
 from openpi.daimon_action_layout import DAIMON_STATE_COLUMNS
 from openpi.daimon_action_layout import get_daimon_contact_layout_indices
-from openpi.daimon_action_layout import get_daimon_ftp1_layout_indices
+from openpi.daimon_action_layout import get_daimon_vla_layout_indices
 from openpi.dataset_lerobot_daimon import DaimonLeRobotDataset
 from openpi.dataset_lerobot_daimon import _EpisodeInfo
 from openpi.dataset_lerobot_daimon import _EpisodeSource
@@ -148,13 +148,13 @@ class DaimonTactileRTCDataset(DaimonLeRobotDataset):
                 data[key] = _read_video_rgb(data[f"{key}_path"], self.image_size)
         return data
 
-    def _map_action_to_ftp1_layout(self, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _map_action_to_vla_layout(self, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         values = np.asarray(values, np.float32)
         if values.ndim == 1:
             values = values[None]
         if values.shape[-1] not in {7, 9}:
             raise ValueError(f"Expected joint/gripper/contact action with 9 values, got {values.shape}")
-        mapped, mask = super()._map_action_to_ftp1_layout(values[..., :7])
+        mapped, mask = super()._map_action_to_vla_layout(values[..., :7])
         contact_indices = get_daimon_contact_layout_indices(mapped.shape[-1])
         if values.shape[-1] == 9:
             mapped[:, contact_indices] = values[:, 7:9]
@@ -203,14 +203,14 @@ class DaimonTactileRTCDataset(DaimonLeRobotDataset):
             raise ValueError("update_step must refer to a real tactile frame")
         frozen_until = min(self.action_horizon, update_step + delay) if update_step else 0
         raw_state = self._raw_state_at(episode, frame_idx)
-        state, _ = self._map_state_to_ftp1_layout(raw_state)
+        state, _ = self._map_state_to_vla_layout(raw_state)
         action_indices = np.minimum(np.arange(frame_idx, frame_idx + self.action_horizon), info.length_30hz - 1)
         raw_actions = self._convert_actions_to_configured_joint_rep(raw_state, episode["robot_actions"][action_indices])
         if update_step and getattr(self.data_config, "rtc_hold_gripper_prefix", False):
             # Replace only the unknown, zero-loss gripper references before normalization.
             gripper = DAIMON_STATE_COLUMNS.index("gripper")
             raw_actions[update_step:frozen_until, gripper] = raw_actions[update_step - 1, gripper]
-        actions, action_mask = self._map_action_to_ftp1_layout(raw_actions)
+        actions, action_mask = self._map_action_to_vla_layout(raw_actions)
         loss_weight = action_mask.copy()
         loss_weight[:frozen_until] = 0
         loss_weight[real_steps:] = 0
@@ -353,7 +353,7 @@ class DaimonTactileRTCDataset(DaimonLeRobotDataset):
         if streaming:
             stats["params"]["state"] = state_accumulator.finalize()
             stats["params"]["actions"] = action_accumulator.finalize()
-        joints, gripper = get_daimon_ftp1_layout_indices(self.data_config.single_arm_action_rep_dim, "left")
+        joints, gripper = get_daimon_vla_layout_indices(self.data_config.single_arm_action_rep_dim, "left")
         full_dim = 2 * self.data_config.single_arm_action_rep_dim + 9 + self.data_config.reserved_action_dim
         for key in ("state", "actions"):
             stats["norm_dim"][key] = [*joints, *gripper]

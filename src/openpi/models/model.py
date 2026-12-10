@@ -32,7 +32,7 @@ class ModelType(enum.Enum):
     PI0 = "pi0"
     PI0_FAST = "pi0_fast"
     PI05 = "pi05"
-    FTP1 = "ftp1"
+    VLA = "vla"
 
 
 # The model always expects these images
@@ -314,9 +314,9 @@ class BaseModelConfig(abc.ABC):
 
     def load_pytorch(self, train_config, weight_path: str):
         logger.info(f"train_config: {train_config}")
-        from openpi.models_pytorch.ftp1_pytorch import FTP1Pytorch
+        from openpi.models_pytorch.vla_pytorch import VLAPytorch
 
-        model = FTP1Pytorch(config=train_config.model)
+        model = VLAPytorch(config=train_config.model)
         safetensors.torch.load_model(model, weight_path)
         return model
 

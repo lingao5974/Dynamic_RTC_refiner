@@ -1,4 +1,4 @@
-"""Install FTP1's transformer extensions into the current Python environment."""
+"""Install VLA's transformer extensions into the current Python environment."""
 
 from pathlib import Path
 import shutil

@@ -19,24 +19,24 @@ from openpi.daimon_action_layout import DAIMON_ARM_JOINT_DIM
 from openpi.daimon_action_layout import DAIMON_MAX_ACTION_INDEX
 from openpi.daimon_action_layout import DAIMON_STATE_COLUMNS
 from openpi.daimon_action_layout import DAIMON_STATE_DIM
-from openpi.daimon_action_layout import FTP1_SINGLE_ARM_JOINT_DIM
-from openpi.daimon_action_layout import get_daimon_ftp1_layout_indices
+from openpi.daimon_action_layout import VLA_SINGLE_ARM_JOINT_DIM
 from openpi.daimon_action_layout import get_daimon_prediction_start
-from openpi.ftp1_action_groups import count_action_group_presence
-from openpi.ftp1_action_groups import get_action_group_stats_path
-from openpi.ftp1_action_groups import get_ftp1_action_group_slices
+from openpi.daimon_action_layout import get_daimon_vla_layout_indices
 from openpi.json_utils import _deserialize_params_value
 from openpi.json_utils import _serialize_params_value
 from openpi.json_utils import dump_json_with_inline_lists
 from openpi.normalization import apply_norm_stats
 from openpi.normalization import calculate_norm_stats
+from openpi.vla_action_groups import count_action_group_presence
+from openpi.vla_action_groups import get_action_group_stats_path
+from openpi.vla_action_groups import get_vla_action_group_slices
 
 # daimon 的 LeRobot state/action 使用不同的本体布局：
 # - state:  joint_1..joint_6 + gripper
 # - action: joint_1..joint_6 + gripper
 #
-# FTP1 原始动作表示是为更通用的机器人/手部结构设计的，维度远大于 7。
-# 共享布局把 Daimon action 塞进 FTP1 槽位：
+# VLA 原始动作表示是为更通用的机器人/手部结构设计的，维度远大于 7。
+# 共享布局把 Daimon action 塞进 VLA 槽位：
 # - 前 6 维机械臂关节写入 arm joint 槽；
 # - state/action 的连续 gripper 共享一个 hand 槽位；
 # - 全部 force 槽位保持为 0 且不参与 loss。
@@ -115,7 +115,7 @@ class _EpisodeInfo:
 def _read_jsonl_rows(jsonl_path: Path) -> list[dict]:
     """读取标准 LeRobot episode jsonl。
 
-    daimon 的真正 LeRobot 数据同时有 parquet 和 jsonl。当前 ftp 环境里的
+    Daimon 数据既可以是 parquet 也可以是 jsonl。部分运行环境里的
     pandas/pyarrow 与 numpy 版本不完全匹配，所以这里优先用纯 Python 的 jsonl，
     避免为了读 parquet 再引入/修复依赖。
     """
@@ -607,7 +607,7 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
     - actions：未来 action_horizon 个 30Hz 步，从 LeRobot `action` 字段读取；
     - tactile defm：取连续 6 个 30Hz 行的第 0 个子帧。
 
-    输出字段结构尽量模拟 FTP1 zarr dataset 的 batch 格式，这样后面的训练代码、
+    输出字段结构尽量模拟 VLA zarr dataset 的 batch 格式，这样后面的训练代码、
     norm stats 代码和模型输入处理可以复用原来的通路。
     """
 
@@ -966,16 +966,16 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             video_backend=self.lerobot_video_backend,
         )
 
-    def _empty_ftp1_layout(self, row_count: int) -> tuple[np.ndarray, np.ndarray]:
-        """Allocate the full FTP1 vector and validity mask."""
+    def _empty_vla_layout(self, row_count: int) -> tuple[np.ndarray, np.ndarray]:
+        """Allocate the full VLA vector and validity mask."""
         total_dim = 2 * self.data_config.single_arm_action_rep_dim + 9 + self.data_config.reserved_action_dim
         return (
             np.zeros((row_count, total_dim), dtype=np.float32),
             np.zeros((row_count, total_dim), dtype=np.float32),
         )
 
-    def _map_state_to_ftp1_layout(self, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Map 6 joints + continuous gripper state into the FTP1 left-arm slots."""
+    def _map_state_to_vla_layout(self, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Map 6 joints + continuous gripper state into the VLA left-arm slots."""
         values = np.asarray(values, dtype=np.float32)
         if values.ndim == 1:
             values = values[None, :]
@@ -985,8 +985,8 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
                 f"({', '.join(DAIMON_STATE_COLUMNS)}), got {values.shape}"
             )
 
-        mapped, mask = self._empty_ftp1_layout(values.shape[0])
-        joint_indices, gripper_indices = get_daimon_ftp1_layout_indices(
+        mapped, mask = self._empty_vla_layout(values.shape[0])
+        joint_indices, gripper_indices = get_daimon_vla_layout_indices(
             self.data_config.single_arm_action_rep_dim,
             arm_side="left",
         )
@@ -996,8 +996,8 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         mask[:, gripper_indices[0]] = 1.0
         return mapped, mask
 
-    def _map_action_to_ftp1_layout(self, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Map relative joint/gripper into FTP1 slots."""
+    def _map_action_to_vla_layout(self, values: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Map relative joint/gripper into VLA slots."""
         values = np.asarray(values, dtype=np.float32)
         if values.ndim == 1:
             values = values[None, :]
@@ -1007,8 +1007,8 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
                 f"({', '.join(DAIMON_ACTION_COLUMNS)}), got {values.shape}"
             )
 
-        mapped, mask = self._empty_ftp1_layout(values.shape[0])
-        joint_indices, gripper_indices = get_daimon_ftp1_layout_indices(
+        mapped, mask = self._empty_vla_layout(values.shape[0])
+        joint_indices, gripper_indices = get_daimon_vla_layout_indices(
             self.data_config.single_arm_action_rep_dim,
             arm_side="left",
         )
@@ -1061,14 +1061,14 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         return self.get_indexed_sample(idx, int(np.random.randint(0, DAIMON_MAX_ACTION_INDEX + 1)))
 
     def get_indexed_sample(self, idx: SupportsIndex, action_index: int) -> dict:
-        """返回一个 FTP1 训练样本。
+        """返回一个 VLA 训练样本。
 
         主要输出字段：
-        - image: 两路 RGB 图像，key 名带 _0 是为了兼容 FTP1 原有多历史帧命名；
+        - image: 两路 RGB 图像，key 名带 _0 是为了兼容 VLA 原有多历史帧命名；
         - tactile: 左/右夹爪连续 6 个 30Hz subframe-0 历史，shape 为 (6,N,H,W,C)；
         - tactile_function_area: 每个触觉 token 的位置编号，daimon 左/右分别用 0/1；
-        - state: 当前 7 维 robot state 映射后的 FTP1 大布局；
-        - actions: 未来 action_horizon 个 30Hz 动作，同样映射到 FTP1 大布局；
+        - state: 当前 7 维 robot state 映射后的 VLA 大布局；
+        - actions: 未来 action_horizon 个 30Hz 动作，同样映射到 VLA 大布局；
         - action_mask: 只表示布局中的有效维度；
         - action_loss_weight: 冷启动全量监督，续推时仅 index+3 起的 action 参与训练。
         """
@@ -1085,8 +1085,8 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         indexed_frame_idx = min(frame_idx + action_index, info.length_30hz - 1)
         initial_raw_state = self._raw_state_at(episode, frame_idx)
         indexed_raw_state = self._raw_state_at(episode, indexed_frame_idx)
-        initial_state, _ = self._map_state_to_ftp1_layout(initial_raw_state)
-        state, _ = self._map_state_to_ftp1_layout(indexed_raw_state)
+        initial_state, _ = self._map_state_to_vla_layout(initial_raw_state)
+        state, _ = self._map_state_to_vla_layout(indexed_raw_state)
 
         # actions 是未来 action_horizon 个 30Hz 步。episode 尾部不够长时，用最后一帧
         # padding，保持训练 batch 中 action 序列长度固定。
@@ -1097,7 +1097,7 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         # In particular, an index-d sample is expressed relative to frame_idx + d,
         # not relative to the fixed chunk-start state at frame_idx.
         raw_actions = self._convert_actions_to_configured_joint_rep(indexed_raw_state, raw_actions)
-        actions, action_mask = self._map_action_to_ftp1_layout(raw_actions)
+        actions, action_mask = self._map_action_to_vla_layout(raw_actions)
         action_loss_weight = self._make_action_loss_weights(
             action_mask,
             get_daimon_prediction_start(action_index),
@@ -1175,7 +1175,7 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         return sample
 
     def set_sample_ratio(self, sample_ratio: float) -> None:
-        # 保留这个接口是为了兼容 FTP1 zarr dataset 的共享训练代码。
+        # 保留这个接口是为了兼容 VLA zarr dataset 的共享训练代码。
         # daimon 直接 reader 的抽样在 generate_norm_stats() 内部通过 Subset 实现。
         _ = sample_ratio
 
@@ -1215,11 +1215,11 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
           share_norm_stats_<independent_norm_mode>_t<norm_time_dim>_<norm_type>.json
 
         统计对象包括：
-        - actions：未来动作序列，使用 action_mask 忽略无效 FTP1 槽位；
+        - actions：未来动作序列，使用 action_mask 忽略无效 VLA 槽位；
         - state：当前状态；
         - tactile：左右 defm 触觉图像。
 
-        这里没有把 RGB image 放进 data_cache，是因为当前 FTP1 的图像处理通常走
+        这里没有把 RGB image 放进 data_cache，是因为当前 VLA 的图像处理通常走
         预训练视觉 backbone 自己的预处理路径；触觉 defm 作为新传感器输入，需要
         和 state/action 一起保存归一化统计。
         """
@@ -1312,9 +1312,9 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             for norm_action_index in range(min(DAIMON_MAX_ACTION_INDEX + 1, self.action_horizon)):
                 indexed_frame_idx = min(frame_idx + norm_action_index, info.length_30hz - 1)
                 indexed_raw_state = self._raw_state_at(episode, indexed_frame_idx)
-                state, _ = self._map_state_to_ftp1_layout(indexed_raw_state)
+                state, _ = self._map_state_to_vla_layout(indexed_raw_state)
                 represented_actions = self._convert_actions_to_configured_joint_rep(indexed_raw_state, raw_actions)
-                actions, action_mask = self._map_action_to_ftp1_layout(represented_actions)
+                actions, action_mask = self._map_action_to_vla_layout(represented_actions)
                 action_mask = self._make_action_loss_weights(
                     action_mask,
                     norm_action_index,
@@ -1337,7 +1337,7 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
 
         if independent_norm_mode == "joint":
             # joint 模式下只对与关节/pose 相关的维度独立统计。daimon 当前默认用 all，
-            # 这里保留是为了和 FTP1 原有 norm stats 接口一致。
+            # 这里保留是为了和 VLA 原有 norm stats 接口一致。
             action_norm_dim = list(range(9))
             action_norm_dim += list(
                 range(
@@ -1419,11 +1419,11 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
                 [self._raw_state_at(episode, int(indexed_frame)) for indexed_frame in indexed_frames],
                 axis=0,
             )
-            mapped_states, _ = self._map_state_to_ftp1_layout(indexed_states)
+            mapped_states, _ = self._map_state_to_vla_layout(indexed_states)
             state_accumulator.update(mapped_states[..., norm_dim])
             for norm_action_index, indexed_raw_state in enumerate(indexed_states):
                 represented_actions = self._convert_actions_to_configured_joint_rep(indexed_raw_state, raw_actions)
-                actions, action_mask = self._map_action_to_ftp1_layout(represented_actions)
+                actions, action_mask = self._map_action_to_vla_layout(represented_actions)
                 action_mask = self._make_action_loss_weights(
                     action_mask,
                     norm_action_index,
@@ -1464,9 +1464,9 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         num_workers: int = 0,
         split: str | None = None,
     ) -> dict:
-        """生成 FTP1 action group 频率统计。
+        """生成 VLA action group 频率统计。
 
-        FTP1 的完整 action 向量包含很多组槽位，但 daimon 当前只监督：
+        VLA 的完整 action 向量包含很多组槽位，但 daimon 当前只监督：
         - 6 个 arm joint；
         - 1 个 gripper 槽位。
 
@@ -1474,9 +1474,9 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         用这些统计避免把永远没有监督的 group 当成有效动作分支。
         """
         _ = batch_size, num_workers
-        group_slices = get_ftp1_action_group_slices(
+        group_slices = get_vla_action_group_slices(
             self.data_config.single_arm_action_rep_dim,
-            FTP1_SINGLE_ARM_JOINT_DIM,
+            VLA_SINGLE_ARM_JOINT_DIM,
             self.data_config.reserved_action_dim,
         )
         sample_count = len(self)
@@ -1485,7 +1485,7 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
 
         # daimon 每个样本的有效 action 维度位置相同，不需要读取真实样本。
         # 直接用一个 9D 占位 action 生成 mask，避免为了 action group 统计触发视频解码。
-        _, action_mask = self._map_action_to_ftp1_layout(
+        _, action_mask = self._map_action_to_vla_layout(
             np.zeros((self.action_horizon, DAIMON_ACTION_DIM), dtype=np.float32)
         )
         _, present_count = count_action_group_presence(action_mask, group_slices)
@@ -1506,7 +1506,7 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             "dataset_config_sha1": dataset_hash,
             "dataset_dirs": [str(path) for path in self.dataset_dirs],
             "single_arm_action_rep_dim": self.data_config.single_arm_action_rep_dim,
-            "arm_joints_dim": FTP1_SINGLE_ARM_JOINT_DIM,
+            "arm_joints_dim": VLA_SINGLE_ARM_JOINT_DIM,
             "reserved_action_dim": self.data_config.reserved_action_dim,
             "group_names": list(group_slices.keys()),
             "group_present_count": group_present_count,
@@ -1530,7 +1530,7 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
     def generate_tactile_input_config(self, save_path: str | None = None) -> str:
         """生成 tactile_input_config.json。
 
-        这个文件告诉 FTP1 触觉 tokenizer 每个触觉输入分支的：
+        这个文件告诉 VLA 触觉 tokenizer 每个触觉输入分支的：
         - shape：例如 [9, 1, 224, 224, 3]；
         - function_areas：例如 [0] 或 [1]；
         - sensor：传感器名，daimon；

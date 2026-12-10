@@ -1,4 +1,4 @@
-"""Bounded failure diagnostics and static-buffer handling for FTP1 training."""
+"""Bounded failure diagnostics and static-buffer handling for VLA training."""
 
 from __future__ import annotations
 
@@ -28,10 +28,10 @@ def configure_training_diagnostics(directory: Path) -> None:
         os.environ.setdefault(name, value)
 
 
-def should_broadcast_ftp1_buffers(model) -> bool:
+def should_broadcast_vla_buffers(model) -> bool:
     """Keep synchronization for unknown buffers; skip only audited constants.
 
-    FTP1's current buffers are SigLIP position IDs and default Gemma RoPE
+    VLA's current buffers are SigLIP position IDs and default Gemma RoPE
     frequencies. Gradient all-reduces and DDP parameter initialization are intact.
     """
     mutable = []
@@ -46,9 +46,9 @@ def should_broadcast_ftp1_buffers(model) -> bool:
             )
             if not (static_positions or static_rope):
                 mutable.append(f"{module_name}.{name}")
-    override = os.environ.get("FTP1_DDP_BROADCAST_BUFFERS", "auto").lower()
+    override = os.environ.get("VLA_DDP_BROADCAST_BUFFERS", "auto").lower()
     if override not in {"auto", "true", "false"}:
-        raise ValueError("FTP1_DDP_BROADCAST_BUFFERS must be auto, true or false")
+        raise ValueError("VLA_DDP_BROADCAST_BUFFERS must be auto, true or false")
     if override == "false" and mutable:
         raise ValueError(f"Cannot disable synchronization of unaudited buffers: {mutable}")
     enabled = override == "true" or bool(mutable)
@@ -61,7 +61,7 @@ class TrainingStallTrace:
 
     def __init__(self, path: Path, timeout_seconds: int = 600):
         if timeout_seconds < 0:
-            raise ValueError("FTP1_STALL_TRACE_SECONDS must be non-negative (0 disables it)")
+            raise ValueError("VLA_STALL_TRACE_SECONDS must be non-negative (0 disables it)")
         self.path = path
         self.timeout_seconds = timeout_seconds
         self._file = None

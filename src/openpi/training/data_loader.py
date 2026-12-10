@@ -551,9 +551,9 @@ class TorchDataLoader:
             "generator": generator,
         }
         if framework == "pytorch" and num_workers > 0:
-            timeout_seconds = int(os.environ.get("FTP1_DATALOADER_TIMEOUT_SECONDS", "600"))
+            timeout_seconds = int(os.environ.get("VLA_DATALOADER_TIMEOUT_SECONDS", "600"))
             if timeout_seconds < 0:
-                raise ValueError("FTP1_DATALOADER_TIMEOUT_SECONDS must be non-negative")
+                raise ValueError("VLA_DATALOADER_TIMEOUT_SECONDS must be non-negative")
             loader_kwargs["timeout"] = timeout_seconds
         if batch_sampler is None:
             if sampler is None:

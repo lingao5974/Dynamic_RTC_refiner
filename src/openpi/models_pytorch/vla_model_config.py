@@ -7,27 +7,27 @@ from typing_extensions import override
 from openpi.models import model as _model
 import openpi.models.gemma as _gemma
 
-#################### Important Definition for FTP1 Model #########################
+#################### Important Definition for VLA Model #########################
 
 # Defintion&Visualization: src/openpi/models_pytorch/definition_tactile_torque_function_area.png
-FTP1_SINGLE_HAND_NUM_TACTILE_AREAS = 24
+VLA_SINGLE_HAND_NUM_TACTILE_AREAS = 24
 
 # Defintion&Visualization: src/openpi/models_pytorch/definition_faas_human_hand_joint.png
 # TODO: add reference to UniDex
-FTP1_SINGLE_HAND_JOINT_DIM = 32
+VLA_SINGLE_HAND_JOINT_DIM = 32
 
-FTP1_SINGLE_ARM_JOINT_DIM = 7
+VLA_SINGLE_ARM_JOINT_DIM = 7
 
 # Single arm action representation dimension = 9 (wrist 9dof) + (arm joints) + (hand joints) = 9 + 7 + 32 = 48
-FTP1_SINGLE_ARM_ACTION_REP_DIM = 9 + FTP1_SINGLE_ARM_JOINT_DIM + FTP1_SINGLE_HAND_JOINT_DIM
+VLA_SINGLE_ARM_ACTION_REP_DIM = 9 + VLA_SINGLE_ARM_JOINT_DIM + VLA_SINGLE_HAND_JOINT_DIM
 
 # Reserved dimension for the future usage.
-FTP1_RESERVED_ACTION_DIM = 15
+VLA_RESERVED_ACTION_DIM = 15
 
 # Total action dimension = 2 * (9dof-wrist-dim + arm-joint-dim + hand-dim) + 9 (9dof-head-dim) + reserved-dim = 2 * 48 + 9 + 15 = 120
-# FTP1_ACTION_DIM = 2 * FTP1_SINGLE_ARM_ACTION_REP_DIM + 9 + FTP1_RESERVED_ACTION_DIM
+# VLA_ACTION_DIM = 2 * VLA_SINGLE_ARM_ACTION_REP_DIM + 9 + VLA_RESERVED_ACTION_DIM
 
-FTP1_ACTION_HORIZON = 30
+VLA_ACTION_HORIZON = 30
 
 ###################################################################################
 
@@ -72,10 +72,10 @@ def filter_dataclass_config_kwargs(config_cls, config_dict: dict, *, context: st
 
 
 @dataclasses.dataclass(frozen=True)
-class FTP1TactileTokenizerConfig:
-    """Configuration for FTP1HptTactileEncoder."""
+class VLATactileTokenizerConfig:
+    """Configuration for VLAHptTactileEncoder."""
 
-    single_hand_num_tactile_areas: int = FTP1_SINGLE_HAND_NUM_TACTILE_AREAS
+    single_hand_num_tactile_areas: int = VLA_SINGLE_HAND_NUM_TACTILE_AREAS
 
     # [state encoding]: FourierStateEncoder parameters for vector-type tactile data
     fourier_dim: int = 8  # Dimension of Fourier encoding for each state dimension
@@ -89,11 +89,11 @@ class FTP1TactileTokenizerConfig:
     # [image_encoding]: Image-type tactile always uses the shared chunk encoder.
     frozen_shared_chunk: bool = False  # Whether to freeze shared chunk encoder parameters
     load_t3_pretrained_checkpoint: bool = True  # Whether to load t3 pretrained checkpoint for shared chunk encoder
-    cache_t3_pretrained_checkpoint_dir: str | None = None  # Defaults to the FTP1 assets directory.
+    cache_t3_pretrained_checkpoint_dir: str | None = None  # Defaults to the VLA assets directory.
 
 
 @dataclasses.dataclass(frozen=True)
-class FTP1ModelConfig(_model.BaseModelConfig):
+class VLAModelConfig(_model.BaseModelConfig):
     dtype: str = "bfloat16"
     paligemma_variant: _gemma.Variant = "gemma_2b"
     action_expert_variant: _gemma.Variant = "gemma_300m"
@@ -104,12 +104,12 @@ class FTP1ModelConfig(_model.BaseModelConfig):
 
     # Set the model specific defaults.
     action_dim: int = 32
-    action_horizon: int = FTP1_ACTION_HORIZON
+    action_horizon: int = VLA_ACTION_HORIZON
     max_token_len: int = None  # type: ignore
     # This config option is not used directly by the model, but it is read by the ModelTransformFactory.
     discrete_state_input: bool = None  # type: ignore
 
-    # FTP1's differences from Pi05:
+    # VLA's differences from Pi05:
 
     # - the state input is selected as: (1) not used, (2) add to adarms conditioning, (3) add to vlm backbones, (4) add to action expert backbones
     state_input_mode: str = "action_expert"  # 'none', 'adarms', 'vl_expert', 'action_expert'
@@ -130,7 +130,7 @@ class FTP1ModelConfig(_model.BaseModelConfig):
     tactile_input_config_file: str | None = (
         None  # only for inference. When training, we generate it automatically from dataset.
     )
-    tactile_tokenizer_config: FTP1TactileTokenizerConfig = dataclasses.field(default_factory=FTP1TactileTokenizerConfig)
+    tactile_tokenizer_config: VLATactileTokenizerConfig = dataclasses.field(default_factory=VLATactileTokenizerConfig)
     # Assets directory for the model. Used to set default cache_t3_pretrained_checkpoint_dir if None.
     assets_dir: str | None = None
 
@@ -169,7 +169,7 @@ class FTP1ModelConfig(_model.BaseModelConfig):
     @property
     @override
     def model_type(self) -> _model.ModelType:
-        return _model.ModelType.FTP1
+        return _model.ModelType.VLA
 
     def set_single_hand_num_tactile_areas(self, single_hand_num_tactile_areas: int):
         object.__setattr__(
@@ -180,14 +180,14 @@ class FTP1ModelConfig(_model.BaseModelConfig):
             ),
         )
 
-    # We erase inputs_spec & get_freeze_filter from the base model config, since the FTP1 model only supports pytorch training & inference now.
+    # We erase inputs_spec & get_freeze_filter from the base model config, since the VLA model only supports pytorch training & inference now.
     @override
     def create(self, rng):
-        raise NotImplementedError("Construct FTP1Pytorch for training and inference")
+        raise NotImplementedError("Construct VLAPytorch for training and inference")
 
     @override
     def inputs_spec(self, *, batch_size: int = 1) -> tuple[_model.Observation, _model.Actions]:
-        raise NotImplementedError("FTP1 uses the PyTorch observation pipeline")
+        raise NotImplementedError("VLA uses the PyTorch observation pipeline")
 
     def get_freeze_filter(self):
         return None

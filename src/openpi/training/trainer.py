@@ -29,27 +29,27 @@ import tqdm
 
 from openpi.daimon_action_layout import DAIMON_ACTION_LAYOUT_VERSION
 from openpi.daimon_action_layout import DAIMON_TACTILE_RTC_LAYOUT_VERSION
-from openpi.models_pytorch.ftp1_model_config import FTP1_SINGLE_ARM_JOINT_DIM
-import openpi.models_pytorch.ftp1_pytorch
+from openpi.models_pytorch.vla_model_config import VLA_SINGLE_ARM_JOINT_DIM
+import openpi.models_pytorch.vla_pytorch
 from openpi.shared.wandb_compat import wandb
 from openpi.training.checkpoint_io import _unwrap_compile_model
 from openpi.training.checkpoint_io import check_train_config_consistency
 from openpi.training.checkpoint_io import collect_trainable_parameters
 from openpi.training.checkpoint_io import get_matching_checkpoint_parameter_names
-from openpi.training.checkpoint_io import load_ftp1_hpt_checkpoint
-from openpi.training.checkpoint_io import load_ftp1_model
 from openpi.training.checkpoint_io import load_partial_weights
+from openpi.training.checkpoint_io import load_vla_hpt_checkpoint
+from openpi.training.checkpoint_io import load_vla_model
 from openpi.training.checkpoint_io import move_to_device
 from openpi.training.checkpoint_io import print_model_statistics
 from openpi.training.checkpoint_io import resolve_model_safetensors_path
-from openpi.training.checkpoint_io import save_ftp1_hpt_checkpoint
+from openpi.training.checkpoint_io import save_vla_hpt_checkpoint
 from openpi.training.checkpoint_io import serialize_model_config_for_comparison
 from openpi.training.checkpoint_io import serialize_train_config_for_comparison
 import openpi.training.config as _config
 import openpi.training.data_loader as _data
 from openpi.training.diagnostics import TrainingStallTrace
 from openpi.training.diagnostics import configure_training_diagnostics
-from openpi.training.diagnostics import should_broadcast_ftp1_buffers
+from openpi.training.diagnostics import should_broadcast_vla_buffers
 from openpi.training.runtime import cleanup_ddp
 from openpi.training.runtime import init_logging
 from openpi.training.runtime import init_wandb
@@ -342,10 +342,10 @@ def _read_env_str(name: str, default: str) -> str:
 
 def _configure_rank_local_compile_cache(rank: int, local_rank: int) -> dict[str, str] | None:
     """Set rank-local torch.compile/triton caches to avoid multi-rank directory collisions."""
-    if not _read_env_bool("FTP1_ENABLE_RANK_LOCAL_COMPILE_CACHE", True):
+    if not _read_env_bool("VLA_ENABLE_RANK_LOCAL_COMPILE_CACHE", True):
         return None
 
-    base_dir = os.environ.get("FTP1_COMPILE_CACHE_BASE") or os.environ.get("TMPDIR")
+    base_dir = os.environ.get("VLA_COMPILE_CACHE_BASE") or os.environ.get("TMPDIR")
     if not base_dir:
         return None
 
@@ -366,9 +366,9 @@ def _configure_rank_local_compile_cache(rank: int, local_rank: int) -> dict[str,
 
 def _tune_torch_dynamo_recompile_limits() -> dict[str, int]:
     """Increase compile cache/recompile limits to better tolerate heterogeneous batch schemas."""
-    target_recompile_limit = _read_env_int("FTP1_TORCHDYNAMO_RECOMPILE_LIMIT", 64)
-    target_accumulated_limit = _read_env_int("FTP1_TORCHDYNAMO_ACCUMULATED_RECOMPILE_LIMIT", 1024)
-    target_cache_limit = _read_env_int("FTP1_TORCHDYNAMO_CACHE_SIZE_LIMIT", target_recompile_limit)
+    target_recompile_limit = _read_env_int("VLA_TORCHDYNAMO_RECOMPILE_LIMIT", 64)
+    target_accumulated_limit = _read_env_int("VLA_TORCHDYNAMO_ACCUMULATED_RECOMPILE_LIMIT", 1024)
+    target_cache_limit = _read_env_int("VLA_TORCHDYNAMO_CACHE_SIZE_LIMIT", target_recompile_limit)
 
     dynamo_cfg = torch._dynamo.config
 
@@ -460,8 +460,8 @@ def create_adamw_param_groups(
     return param_groups, stats
 
 
-def _freeze_ftp1_vlm_branch(model: torch.nn.Module) -> dict[str, int]:
-    """Freeze the FTP1 PaliGemma VLM branch without touching action/tactile experts."""
+def _freeze_vla_vlm_branch(model: torch.nn.Module) -> dict[str, int]:
+    """Freeze the VLA PaliGemma VLM branch without touching action/tactile experts."""
     paligemma_with_expert = getattr(model, "paligemma_with_expert", None)
     if paligemma_with_expert is None:
         raise ValueError("freeze_vlm_branch=True requires model.paligemma_with_expert.")
@@ -538,7 +538,7 @@ def _extract_loss_and_extras(
 
 
 def train_loop(config: _config.TrainConfig, *, stall_trace=None):
-    """FTP1 PyTorch 数据训练主循环。
+    """VLA PyTorch 数据训练主循环。
 
     这里集中处理单卡/DDP、torch.compile、断点恢复、部分权重加载、按 domain 统计日志、
     验证集评估和 profiler trace 等训练期功能。
@@ -552,7 +552,7 @@ def train_loop(config: _config.TrainConfig, *, stall_trace=None):
         getattr(data_config, "data_dirs", [])
     )
     if not (uses_zarr_dataset or uses_lerobot_dataset):
-        raise ValueError("FTP1 training requires either dataset_config_path (zarr) or lerobot_data_dir.")
+        raise ValueError("VLA training requires either dataset_config_path (zarr) or lerobot_data_dir.")
     _validate_direct_daimon_training(
         uses_lerobot_dataset=uses_lerobot_dataset,
         model_config=config.model,
@@ -693,13 +693,13 @@ def train_loop(config: _config.TrainConfig, *, stall_trace=None):
         seed=config.seed,
         framework="pytorch",
         domain_batch_split=True,  # Enable domain_batch_split functionality
-        load_zarr_norm_stats=True,  # Load FTP1 dataset normalization statistics
+        load_zarr_norm_stats=True,  # Load VLA dataset normalization statistics
     )
     val_dataset = None
     model_cfg = config.model
     # Update dtype to match pytorch_training_precision
     object.__setattr__(model_cfg, "dtype", config.pytorch_training_precision)
-    # Unwrap the dataset to get the underlying FTP1 dataset.
+    # Unwrap the dataset to get the underlying VLA dataset.
     from openpi.training.data_loader import _unwrap_dataset
 
     base_dataset = _unwrap_dataset(train_data_loader._data_loader.torch_loader.dataset)
@@ -733,11 +733,11 @@ def train_loop(config: _config.TrainConfig, *, stall_trace=None):
         logging.info(f"Tactile input config file: {tactile_input_config} !!!!")
 
     # set tactile input config file
-    # FTP1 的 tactile encoder 结构依赖数据集声明的 tactile input config。
+    # VLA 的 tactile encoder 结构依赖数据集声明的 tactile input config。
     # 这个路径来自最终 dataset，而不是纯训练 config，所以必须先实例化 dataset，
     # 再把最终 tactile_input_config_file 写回 model_cfg 后创建模型。
     object.__setattr__(model_cfg, "tactile_input_config_file", tactile_input_config)
-    model = openpi.models_pytorch.ftp1_pytorch.FTP1Pytorch(model_cfg).to(device)
+    model = openpi.models_pytorch.vla_pytorch.VLAPytorch(model_cfg).to(device)
     if is_main:
         print_model_statistics(model)
 
@@ -783,13 +783,24 @@ def train_loop(config: _config.TrainConfig, *, stall_trace=None):
         )
 
     loaded_param_names: set[str] = set()
-    if config.reduce_loaded_params_lr_warmup_only and config.pytorch_weight_path is None:
+    if config.vlm_pretrained_path:
+        from openpi.vlm_tactile_features import initialize_policy_vlm
+
+        loaded_param_names = initialize_policy_vlm(model, pathlib.Path(config.vlm_pretrained_path))
+        logging.info(
+            "Initialized only the base VLM from %s (%d tensors); action/tactile parameters remain fresh",
+            config.vlm_pretrained_path,
+            len(loaded_param_names),
+        )
+    elif config.pytorch_weight_path is None and not resuming:
+        logging.info("Fresh random initialization: no VLM or task checkpoint loaded")
+    if config.reduce_loaded_params_lr_warmup_only and not (config.pytorch_weight_path or config.vlm_pretrained_path):
         logging.warning(
             "reduce_loaded_params_lr_warmup_only is enabled but pytorch_weight_path is not set; using standard LR."
         )
 
     if config.pytorch_weight_path is not None:
-        logging.info(f"Loading weights from {config.pytorch_weight_path} via load_ftp1_model")
+        logging.info(f"Loading weights from {config.pytorch_weight_path} via load_vla_model")
         if config.reduce_loaded_params_lr_warmup_only:
             # 这里要在 DDP/torch.compile 包装之前收集 checkpoint 中能匹配到的参数名。
             # 包装后参数名可能带上 module. 或 _orig_mod. 前缀，容易导致“本该低 LR 的已加载参数”
@@ -812,7 +823,7 @@ def train_loop(config: _config.TrainConfig, *, stall_trace=None):
             load_partial_weights(model, model_path)
             logging.info(f"Loaded PyTorch weights from {config.pytorch_weight_path}")
         else:
-            _, _, loaded_ckpt_dir = load_ftp1_model(
+            _, _, loaded_ckpt_dir = load_vla_model(
                 checkpoint_dir=config.pytorch_weight_path,
                 tactile_input_config_file=tactile_input_config,
                 device=device,
@@ -823,9 +834,9 @@ def train_loop(config: _config.TrainConfig, *, stall_trace=None):
             logging.info(f"Loaded PyTorch weights/tokenizers from checkpoint: {loaded_ckpt_dir}")
 
     if getattr(config, "freeze_vlm_branch", False):
-        freeze_stats = _freeze_ftp1_vlm_branch(model)
+        freeze_stats = _freeze_vla_vlm_branch(model)
         logging.info(
-            "Frozen FTP1 VLM branch: %d tensors, %.2fM params. Remaining trainable params: %.2fM",
+            "Frozen VLA VLM branch: %d tensors, %.2fM params. Remaining trainable params: %.2fM",
             freeze_stats["frozen_tensors"],
             freeze_stats["frozen_numel"] / 1_000_000,
             freeze_stats["trainable_numel"] / 1_000_000,
@@ -851,7 +862,7 @@ def train_loop(config: _config.TrainConfig, *, stall_trace=None):
 
     # Wrap model with DDP first (before torch.compile for multi-GPU compatibility)
     if use_ddp:
-        # FTP1 models may have unused parameters due to conditional branches (e.g., tactile expert, state modes),
+        # VLA models may have unused parameters due to conditional branches (e.g., tactile expert, state modes),
         # so we always set find_unused_parameters=True to avoid DDP errors.
         # Setting this to False can improve performance but requires all parameters to be used in forward pass.
         find_unused = True
@@ -859,7 +870,7 @@ def train_loop(config: _config.TrainConfig, *, stall_trace=None):
             model,
             device_ids=[device.index] if device.type == "cuda" else None,
             find_unused_parameters=find_unused,
-            broadcast_buffers=should_broadcast_ftp1_buffers(model),
+            broadcast_buffers=should_broadcast_vla_buffers(model),
             gradient_as_bucket_view=True,  # Enable for memory efficiency
             static_graph=False,  # Disable since we need Heterogeneous Batching
         )
@@ -959,7 +970,7 @@ def train_loop(config: _config.TrainConfig, *, stall_trace=None):
     # Load checkpoint if resuming
     global_step = 0
     if resuming:
-        global_step = load_ftp1_hpt_checkpoint(model, optim, config.checkpoint_dir, device, global_step=latest_step)
+        global_step = load_vla_hpt_checkpoint(model, optim, config.checkpoint_dir, device, global_step=latest_step)
         logging.info(f"Resumed training from step {global_step}")
 
     if load_optimizer_after_ddp:
@@ -999,15 +1010,15 @@ def train_loop(config: _config.TrainConfig, *, stall_trace=None):
     model.train()
     start_time = time.time()
 
-    profiler_enabled = _read_env_bool("FTP1_TORCH_PROFILER", False)
-    profiler_rank0_only = _read_env_bool("FTP1_TORCH_PROFILER_RANK0_ONLY", True)
-    profiler_start_step = _read_env_int("FTP1_PROFILE_START_STEP", -1)
-    profiler_end_step = _read_env_int("FTP1_PROFILE_END_STEP", -1)
-    profiler_record_shapes = _read_env_bool("FTP1_TORCH_PROFILER_RECORD_SHAPES", False)
-    profiler_profile_memory = _read_env_bool("FTP1_TORCH_PROFILER_PROFILE_MEMORY", False)
-    profiler_with_stack = _read_env_bool("FTP1_TORCH_PROFILER_WITH_STACK", False)
+    profiler_enabled = _read_env_bool("VLA_TORCH_PROFILER", False)
+    profiler_rank0_only = _read_env_bool("VLA_TORCH_PROFILER_RANK0_ONLY", True)
+    profiler_start_step = _read_env_int("VLA_PROFILE_START_STEP", -1)
+    profiler_end_step = _read_env_int("VLA_PROFILE_END_STEP", -1)
+    profiler_record_shapes = _read_env_bool("VLA_TORCH_PROFILER_RECORD_SHAPES", False)
+    profiler_profile_memory = _read_env_bool("VLA_TORCH_PROFILER_PROFILE_MEMORY", False)
+    profiler_with_stack = _read_env_bool("VLA_TORCH_PROFILER_WITH_STACK", False)
     profiler_defer_trace_export = _read_env_bool(
-        "FTP1_TORCH_PROFILER_DEFER_TRACE_EXPORT",
+        "VLA_TORCH_PROFILER_DEFER_TRACE_EXPORT",
         use_ddp and profiler_rank0_only,
     )
 
@@ -1022,10 +1033,10 @@ def train_loop(config: _config.TrainConfig, *, stall_trace=None):
     )
     if should_profile:
         # profiler 默认通过环境变量开启，避免每次普通训练都承担 trace 开销。
-        # DDP 下通常只采 rank0，必要时可关闭 FTP1_TORCH_PROFILER_RANK0_ONLY 观察所有 rank。
+        # DDP 下通常只采 rank0，必要时可关闭 VLA_TORCH_PROFILER_RANK0_ONLY 观察所有 rank。
         # defer_trace_export 用于把 trace 导出推迟到训练结束，减少活跃训练窗口内的 IO 干扰。
         profiler_dir = _read_env_str(
-            "FTP1_PROFILE_DIR",
+            "VLA_PROFILE_DIR",
             str(config.assets_dirs / data_config.repo_id / "profiler" / config.exp_name),
         )
         os.makedirs(profiler_dir, exist_ok=True)
@@ -1327,7 +1338,7 @@ def train_loop(config: _config.TrainConfig, *, stall_trace=None):
                     if val_data_loader is not None:
                         # 验证阶段需要调用模型自定义的 sample_actions() 推理接口。
                         # DDP 和 torch.compile 外层 wrapper 不一定直接暴露这个方法，所以后面会先 unwrap
-                        # compile wrapper，再 unwrap DDP，拿到底层 FTP1Pytorch 实例做采样。
+                        # compile wrapper，再 unwrap DDP，拿到底层 VLAPytorch 实例做采样。
                         model.eval()
                         val_infos = []
                         first_batch_action_curve_images = None
@@ -1449,7 +1460,7 @@ def train_loop(config: _config.TrainConfig, *, stall_trace=None):
                                         domain_names=domain_names,
                                         val_dataset=val_dataset,
                                         single_arm_action_rep_dim=config.single_arm_action_rep_dim,
-                                        arm_joints_dim=FTP1_SINGLE_ARM_JOINT_DIM,
+                                        arm_joints_dim=VLA_SINGLE_ARM_JOINT_DIM,
                                         reserved_action_dim=config.reserved_action_dim,
                                         initial_sample_actions=(
                                             initial_sample_actions
@@ -1479,7 +1490,7 @@ def train_loop(config: _config.TrainConfig, *, stall_trace=None):
                                                 domain_names=domain_names,
                                                 val_dataset=val_dataset,
                                                 single_arm_action_rep_dim=config.single_arm_action_rep_dim,
-                                                arm_joints_dim=FTP1_SINGLE_ARM_JOINT_DIM,
+                                                arm_joints_dim=VLA_SINGLE_ARM_JOINT_DIM,
                                                 reserved_action_dim=config.reserved_action_dim,
                                                 max_samples=10,
                                             )
@@ -1550,9 +1561,9 @@ def train_loop(config: _config.TrainConfig, *, stall_trace=None):
                         model.train()
 
                 # Save checkpoint using the new mechanism
-                # checkpoint 的保存间隔、保留策略和主进程判断都封装在 save_ftp1_hpt_checkpoint() 内部。
+                # checkpoint 的保存间隔、保留策略和主进程判断都封装在 save_vla_hpt_checkpoint() 内部。
                 # 训练循环每个 step 调一次即可，避免在主循环里重复维护保存策略。
-                save_ftp1_hpt_checkpoint(
+                save_vla_hpt_checkpoint(
                     model,
                     optim,
                     global_step,
@@ -1611,11 +1622,11 @@ def main():
     config = _config.cli()
     # Finalize config after command line arguments are applied
     # This sets all computed/derived values (e.g., action_dim, assets_dir, cache_t3_pretrained_checkpoint_dir)
-    if isinstance(config, _config.FTP1TrainConfig):
+    if isinstance(config, _config.VLATrainConfig):
         config.finalize_config()
     diagnostics_dir = pathlib.Path(
         os.environ.get(
-            "FTP1_DIAGNOSTICS_DIR",
+            "VLA_DIAGNOSTICS_DIR",
             str(pathlib.Path(config.checkpoint_base_dir) / config.name / "_logs" / config.exp_name / "diagnostics"),
         )
     )
@@ -1623,7 +1634,7 @@ def main():
     rank = int(os.environ.get("RANK", "0"))
     with TrainingStallTrace(
         diagnostics_dir / f"stack.rank{rank}.pid{os.getpid()}.log",
-        timeout_seconds=_read_env_int("FTP1_STALL_TRACE_SECONDS", 600),
+        timeout_seconds=_read_env_int("VLA_STALL_TRACE_SECONDS", 600),
     ) as stall_trace:
         train_loop(config, stall_trace=stall_trace)
 

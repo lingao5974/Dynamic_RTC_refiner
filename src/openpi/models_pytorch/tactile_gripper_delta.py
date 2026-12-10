@@ -1,6 +1,6 @@
 """Single-frame, two-view tactile prediction of pos[t+1] - pos[t].
 
-The encoder architecture is reused from FTP1's tactile branch. Every instance
+The encoder architecture is reused from VLA's tactile branch. Every instance
 starts with independent random weights; no VTLA or T3 checkpoint is loaded.
 VTLA's desired contact state (1, 1) is an external enable condition, not an
 extra model input. Optional prompt conditioning adds a trainable projection of

@@ -26,12 +26,12 @@ DAIMON_ACTION_DIM = len(DAIMON_ACTION_COLUMNS)
 DAIMON_ROBOT_COLUMNS = DAIMON_ACTION_COLUMNS
 DAIMON_ROBOT_DIM = DAIMON_ACTION_DIM
 
-FTP1_SINGLE_ARM_JOINT_DIM = 7
-FTP1_GRIPPER_HAND_SLOT_INDEX = 28
+VLA_SINGLE_ARM_JOINT_DIM = 7
+VLA_GRIPPER_HAND_SLOT_INDEX = 28
 DAIMON_MAX_ACTION_INDEX = 25
 DAIMON_RTC_FROZEN_FUTURE_STEPS = 3
 
-# Bump this whenever the raw fields, FTP1 slots, or relative-reference semantics change.
+# Bump this whenever the raw fields, VLA slots, or relative-reference semantics change.
 DAIMON_ACTION_LAYOUT_VERSION = "left_arm_v14_indexed_relative_dit_state_rtc3_clean_prefix_max25"
 
 # Tactile RTC uses one fixed chunk-start reference and predicts contact alongside
@@ -57,11 +57,11 @@ def get_daimon_prediction_start(action_index: int) -> int:
     return action_index + DAIMON_RTC_FROZEN_FUTURE_STEPS
 
 
-def get_daimon_ftp1_layout_indices(
+def get_daimon_vla_layout_indices(
     single_arm_action_rep_dim: int,
     arm_side: str = "left",
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    """Return FTP1 indices for six arm joints and one shared gripper field."""
+    """Return VLA indices for six arm joints and one shared gripper field."""
     if arm_side == "right":
         arm_start = 0
     elif arm_side == "left":
@@ -70,7 +70,7 @@ def get_daimon_ftp1_layout_indices(
         raise ValueError(f"arm_side must be 'left' or 'right', got {arm_side!r}")
 
     arm_joint_start = arm_start + 9
-    hand_start = arm_joint_start + FTP1_SINGLE_ARM_JOINT_DIM
+    hand_start = arm_joint_start + VLA_SINGLE_ARM_JOINT_DIM
     hand_end = arm_start + single_arm_action_rep_dim
     hand_dim = hand_end - hand_start
     if hand_dim < 1:
@@ -80,7 +80,7 @@ def get_daimon_ftp1_layout_indices(
 
     # Preserve the original Daimon gripper position (slot 28) for the full 48D
     # arm layout. Compact layouts use their final hand slot.
-    gripper_slot = min(FTP1_GRIPPER_HAND_SLOT_INDEX, hand_dim - 1)
+    gripper_slot = min(VLA_GRIPPER_HAND_SLOT_INDEX, hand_dim - 1)
     joint_indices = tuple(range(arm_joint_start, arm_joint_start + DAIMON_ARM_JOINT_DIM))
     gripper_indices = (hand_start + gripper_slot,)
     return joint_indices, gripper_indices

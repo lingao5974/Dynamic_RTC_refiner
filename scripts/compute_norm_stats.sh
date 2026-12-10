@@ -5,7 +5,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
-repo_id="daimon_tactile_rtc_contact_v16"
+repo_id="${REPO_ID:-daimon_tactile_rtc}"
+config_name="${CONFIG_NAME:-dynamic_rtc_refiner}"
 python_bin="${PYTHON_BIN:-python}"
 
 # 在这里直接写 LeRobot 数据集路径。
@@ -46,6 +47,7 @@ fi
 
 COMPUTE_ARGS=(
   --repo_id=${repo_id}
+  --config_name=${config_name}
   --assets_base_dir=${assets_base_dir}
   "${DATA_ARGS[@]}"
   --image_size=224

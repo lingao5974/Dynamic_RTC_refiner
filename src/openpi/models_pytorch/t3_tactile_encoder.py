@@ -23,8 +23,8 @@ import timm.models.vision_transformer as timm_vit
 import torch
 from torch import nn
 
-from openpi.models_pytorch.ftp1_model_config import T3_PRETRAINED_SENSOR_NAME_MAP
-from openpi.models_pytorch.ftp1_model_config import T3_PRETRAINED_TACTILE_ENCODER_CHECKPOINTS_BASE_URL
+from openpi.models_pytorch.vla_model_config import T3_PRETRAINED_SENSOR_NAME_MAP
+from openpi.models_pytorch.vla_model_config import T3_PRETRAINED_TACTILE_ENCODER_CHECKPOINTS_BASE_URL
 from openpi.shared import download
 
 

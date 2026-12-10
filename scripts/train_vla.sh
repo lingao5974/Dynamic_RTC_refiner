@@ -9,8 +9,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
-repo_id="daimon_tactile_rtc_contact_v16"
-exp_name="${EXP_NAME:-daimon_tactile_rtc_late_touch_v17}"
+repo_id="${REPO_ID:-daimon_tactile_rtc}"
+config_name="${CONFIG_NAME:-dynamic_rtc_refiner}"
+exp_name="${EXP_NAME:-dynamic_rtc_refiner_30k}"
 python_bin="${PYTHON_BIN:-python}"
 
 
@@ -181,6 +182,11 @@ if [ "${resume}" = "true" ] && [ -n "${pytorch_weight_path}" ]; then
   exit 1
 fi
 
+if [ -n "${VLM_PRETRAINED_PATH:-}" ] && { [ -n "${pytorch_weight_path}" ] || [ "${resume}" = "true" ]; }; then
+  echo "VLM_PRETRAINED_PATH cannot be combined with PYTORCH_WEIGHT_PATH or RESUME=true." >&2
+  exit 2
+fi
+
 if [[ -z "${DATA_DIR:-}${DATA_DIRS:-}${LEROBOT_DATA_DIR:-}" ]]; then
   echo "Set DATA_DIR=/path/to/raw_episodes or DATA_DIRS=/path/one,/path/two" >&2
   exit 2
@@ -206,7 +212,7 @@ else
   fi
 fi
 
-checkpoint_dir="${checkpoint_base_dir}/ftp1/${exp_name}"
+checkpoint_dir="${checkpoint_base_dir}/${config_name}/${exp_name}"
 # Only rank 0 owns the fresh-run directory guard. A worker may reach this check
 # after rank 0 has already created the shared checkpoint directory.
 if [ "${node_rank}" -eq 0 ] && [ -d "${checkpoint_dir}" ] && [ "${resume}" != "true" ] && [ "${overwrite}" != "true" ]; then
@@ -216,7 +222,7 @@ if [ "${node_rank}" -eq 0 ] && [ -d "${checkpoint_dir}" ] && [ "${resume}" != "t
 fi
 
 TRAIN_ARGS=(
-  ftp1
+  "${config_name}"
   --exp_name=${exp_name}
   --repo_id=${repo_id}
   --checkpoint_base_dir=${checkpoint_base_dir}
@@ -333,6 +339,10 @@ if [ -n "${pytorch_weight_path}" ]; then
   TRAIN_ARGS+=(--pytorch_weight_path=${pytorch_weight_path})
 fi
 
+if [ -n "${VLM_PRETRAINED_PATH:-}" ]; then
+  TRAIN_ARGS+=(--vlm_pretrained_path="${VLM_PRETRAINED_PATH}")
+fi
+
 if [ -n "${lerobot_video_backend}" ]; then
   TRAIN_ARGS+=(--lerobot_video_backend=${lerobot_video_backend})
 fi
@@ -369,7 +379,7 @@ if [ "${DRY_RUN:-false}" = "true" ]; then
 fi
 
 if [ "${enable_file_log}" = "true" ]; then
-  log_dir="${LOG_DIR:-${checkpoint_base_dir}/ftp1/_logs/${exp_name}}"
+  log_dir="${LOG_DIR:-${checkpoint_base_dir}/${config_name}/_logs/${exp_name}}"
   mkdir -p "${log_dir}"
   log_timestamp="$(date +%Y%m%d_%H%M%S)"
   if [ "${nnodes}" -gt 1 ]; then

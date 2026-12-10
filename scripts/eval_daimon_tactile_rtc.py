@@ -23,7 +23,7 @@ for _path in (_ROOT, _ROOT / "src", _ROOT / "packages/openpi-client/src"):
 
 from openpi.daimon_action_layout import DAIMON_TACTILE_RTC_LAYOUT_VERSION  # noqa: E402
 from openpi.daimon_action_layout import get_daimon_contact_layout_indices  # noqa: E402
-from openpi.daimon_action_layout import get_daimon_ftp1_layout_indices  # noqa: E402
+from openpi.daimon_action_layout import get_daimon_vla_layout_indices  # noqa: E402
 from openpi.dataset_daimon_tactile_rtc import DaimonTactileRTCDataset  # noqa: E402
 
 
@@ -78,7 +78,7 @@ def run_chunk(policy, dataset, global_idx: int, *, update_steps=(10, 20), delay=
 
 
 def compute_metrics(result, sample, *, single_arm_action_rep_dim=48, real_steps=30):
-    joints, gripper = get_daimon_ftp1_layout_indices(single_arm_action_rep_dim, arm_side="left")
+    joints, gripper = get_daimon_vla_layout_indices(single_arm_action_rep_dim, arm_side="left")
     robot_slots = [*joints, *gripper]
     contact_slots = get_daimon_contact_layout_indices(sample["actions"].shape[-1])
     prediction = np.asarray(result["actions"])[:real_steps]
@@ -100,7 +100,7 @@ def compute_metrics(result, sample, *, single_arm_action_rep_dim=48, real_steps=
 
 
 def validate_server_metadata(metadata):
-    if metadata.get("policy") != "ftp1_daimon_tactile_rtc":
+    if metadata.get("policy") not in {"dynamic_rtc_refiner", "ftp1_daimon_tactile_rtc"}:
         raise ValueError("The server must expose the tactile RTC protocol")
     if metadata.get("daimon_action_layout_version") != DAIMON_TACTILE_RTC_LAYOUT_VERSION:
         raise ValueError("The server checkpoint must use the current row-aligned tactile RTC layout")
@@ -120,7 +120,7 @@ def make_raw_dataset(
         lerobot_data_dir=str(episode),
         data_dirs=[],
         repo_id="evaluation",
-        assets_dirs=Path("/tmp/ftp1-tactile-rtc-eval"),
+        assets_dirs=Path("/tmp/vla-tactile-rtc-eval"),
         image_size=image_size,
         tactile_history_frames=6,
         tactile_modality="defm_change",
@@ -171,12 +171,12 @@ def main():
         reserved = int(metadata["reserved_action_dim"])
         image_size = int(metadata.get("image_size", 224))
     else:
-        from openpi.policies.daimon_tactile_rtc_policy import FTP1DaimonTactileRTCPolicy
-        from openpi.policies.ftp1_inference_wrapper import FTP1InferenceWrapper
-        from scripts.serve_ftp1_daimon_policy import _load_checkpoint_action_contract
-        from scripts.serve_ftp1_daimon_policy import _validate_tactile_rtc_model_contract
+        from openpi.policies.daimon_tactile_rtc_policy import VLADaimonTactileRTCPolicy
+        from openpi.policies.vla_inference_wrapper import VLAInferenceWrapper
+        from scripts.serve_policy import _load_checkpoint_action_contract
+        from scripts.serve_policy import _validate_tactile_rtc_model_contract
 
-        wrapper = FTP1InferenceWrapper(
+        wrapper = VLAInferenceWrapper(
             checkpoint_dir=args.checkpoint_dir,
             domain_name="daimon",
             device=args.device,
@@ -193,7 +193,7 @@ def main():
         single_arm = int(contract.get("single_arm_action_rep_dim") or 48)
         reserved = int(contract.get("reserved_action_dim") or 15)
         image_size = next(iter(wrapper.tactile_key_shape_map.values()))[-3]
-        policy = FTP1DaimonTactileRTCPolicy(wrapper, single_arm_action_rep_dim=single_arm)
+        policy = VLADaimonTactileRTCPolicy(wrapper, single_arm_action_rep_dim=single_arm)
     dataset = make_raw_dataset(
         episode, image_size=image_size, single_arm=single_arm, reserved=reserved, delay=args.delay, prompt=args.prompt
     )

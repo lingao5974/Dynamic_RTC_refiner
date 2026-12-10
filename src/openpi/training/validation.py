@@ -1,5 +1,5 @@
 """
-Validation functions for FTP1 training.
+Validation functions for VLA training.
 
 This module contains functions for computing and aggregating validation metrics
 in distributed training scenarios.
@@ -14,11 +14,11 @@ import scipy.spatial.transform as st
 import torch
 import torch.distributed as dist
 
-from openpi.ftp1_rtc_metrics import aggregate_rtc_metric_stats
-from openpi.ftp1_rtc_metrics import compute_rtc_metric_stats
 from openpi.normalization import apply_norm_stats
 from openpi.pose_utils import rot6d_to_mat
 from openpi.shared.wandb_compat import wandb
+from openpi.vla_rtc_metrics import aggregate_rtc_metric_stats
+from openpi.vla_rtc_metrics import compute_rtc_metric_stats
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt

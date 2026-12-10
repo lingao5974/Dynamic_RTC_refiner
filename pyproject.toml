@@ -1,7 +1,7 @@
 [project]
 name = "openpi"
 version = "0.1.0"
-description = "FTP1 tactile VLA training, RTC inference and gripper refinement"
+description = "Dynamic RTC Refiner: tactile VLA training and gripper refinement"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 license = { file = "LICENSE" }

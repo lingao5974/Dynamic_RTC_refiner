@@ -34,7 +34,7 @@ def make_paligemma_config(vlm_config, *, use_adarms=False):
     return vlm_config_hf
 
 
-class FTP1PaliGemmaWithExpertModel(nn.Module):
+class VLAPaliGemmaWithExpertModel(nn.Module):
     def __init__(
         self,
         vlm_config,

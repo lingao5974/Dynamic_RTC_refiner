@@ -92,6 +92,14 @@ def materialize_vlm_buffers(model: torch.nn.Module) -> None:
         raise ValueError("Uninitialized nonpersistent VLM buffers")
 
 
+def initialize_policy_vlm(policy: torch.nn.Module, checkpoint: Path) -> set[str]:
+    """Load only the base VLM, preserving fresh action/tactile parameter values."""
+    model = policy.paligemma_with_expert.paligemma.model
+    state = read_vlm_state(Path(checkpoint), model)
+    model.load_state_dict(state, strict=True)
+    return {"paligemma_with_expert.paligemma.model." + name for name in state}
+
+
 class FrozenVLMExtractor:
     """SigLIP + language backbone only; no decoder LM head or policy experts."""
 
@@ -100,7 +108,7 @@ class FrozenVLMExtractor:
         from transformers import PaliGemmaModel
 
         from openpi.models.gemma import get_config
-        from openpi.models_pytorch.ftp1_gemma_pytorch import make_paligemma_config
+        from openpi.models_pytorch.vla_gemma_pytorch import make_paligemma_config
 
         self.checkpoint = physical_path(checkpoint)
         tokenizer_path = physical_path(tokenizer_path)
@@ -116,7 +124,7 @@ class FrozenVLMExtractor:
         self.model.load_state_dict(read_vlm_state(self.checkpoint, self.model), strict=True, assign=True)
         materialize_vlm_buffers(self.model)
         # Preserve the checkpoint's mixed norm/patch dtypes on CUDA, exactly
-        # as FTP1 does. CPU validation uses FP32 consistently.
+        # as VLA does. CPU validation uses FP32 consistently.
         if self.device.type == "cpu":
             self.model.float()
         self.model.to(self.device).eval().requires_grad_(requires_grad=False)

@@ -1,4 +1,4 @@
-"""FTP1 PyTorch training entrypoint for Daimon tactile RTC recordings."""
+"""VLA PyTorch training entrypoint for Daimon tactile RTC recordings."""
 
 from pathlib import Path
 import sys

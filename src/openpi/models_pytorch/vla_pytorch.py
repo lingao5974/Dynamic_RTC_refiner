@@ -11,24 +11,24 @@ import torch.nn.functional as F  # noqa: N812
 from torch.utils._pytree import tree_map
 from transformers.cache_utils import DynamicCache
 
-from openpi.ftp1_action_groups import compute_weighted_masked_loss
-from openpi.ftp1_action_groups import zero_invalid_action_dims
 import openpi.models.gemma as _gemma
-from openpi.models_pytorch.ftp1_attention_masks import build_action_denoise_layout
-from openpi.models_pytorch.ftp1_attention_masks import build_expert_attention_layout
-from openpi.models_pytorch.ftp1_attention_masks import build_prefix_attention_layout
-from openpi.models_pytorch.ftp1_attention_masks import build_tactile_attention_layout
-from openpi.models_pytorch.ftp1_blocks import FourierStateEncoder
-from openpi.models_pytorch.ftp1_blocks import FTP1HptTactileEncoder
-from openpi.models_pytorch.ftp1_gemma_pytorch import FTP1PaliGemmaWithExpertModel
-from openpi.models_pytorch.ftp1_model_config import FTP1ModelConfig
 from openpi.models_pytorch.model_utils import create_sinusoidal_pos_embedding
 from openpi.models_pytorch.model_utils import sample_beta
 import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
+from openpi.models_pytorch.vla_attention_masks import build_action_denoise_layout
+from openpi.models_pytorch.vla_attention_masks import build_expert_attention_layout
+from openpi.models_pytorch.vla_attention_masks import build_prefix_attention_layout
+from openpi.models_pytorch.vla_attention_masks import build_tactile_attention_layout
+from openpi.models_pytorch.vla_blocks import FourierStateEncoder
+from openpi.models_pytorch.vla_blocks import VLAHptTactileEncoder
+from openpi.models_pytorch.vla_gemma_pytorch import VLAPaliGemmaWithExpertModel
+from openpi.models_pytorch.vla_model_config import VLAModelConfig
+from openpi.vla_action_groups import compute_weighted_masked_loss
+from openpi.vla_action_groups import zero_invalid_action_dims
 
 
 @dataclass(frozen=True)
-class FTP1VLMCache:
+class VLAVLMCache:
     """Visual prefix cache bound to a single model and action chunk."""
 
     past_key_values: DynamicCache
@@ -39,10 +39,10 @@ class FTP1VLMCache:
 
 
 @dataclass(frozen=True)
-class FTP1FlowCache:
+class VLAFlowCache:
     """Immutable chunk-start context and partially denoised actions."""
 
-    vlm_cache: FTP1VLMCache
+    vlm_cache: VLAVLMCache
     x_split: Tensor
     observation: object
     split_time: float
@@ -135,8 +135,8 @@ def build_per_action_flow_time(
     return action_time
 
 
-class FTP1Pytorch(nn.Module):
-    def __init__(self, config: FTP1ModelConfig):
+class VLAPytorch(nn.Module):
+    def __init__(self, config: VLAModelConfig):
         # Updation from Pi0Pytorch:
         # 1. add action_dim, then adjust action_in_proj & action_out_proj
         # 2. add state dim & processing logic (could be selected):
@@ -150,7 +150,7 @@ class FTP1Pytorch(nn.Module):
         super().__init__()
         self.config = config
         self.action_dim = config.action_dim
-        # FTP1 uses pi05 mode (always uses adarms for action expert)
+        # VLA uses pi05 mode (always uses adarms for action expert)
         self.pi05 = True
 
         paligemma_config = _gemma.get_config(config.paligemma_variant)  # default: 2b
@@ -159,7 +159,7 @@ class FTP1Pytorch(nn.Module):
 
         # Conditionally create tactile encoder and expert branch.
         if config.use_tactile_input:
-            self.hpt_tactile_encoder = FTP1HptTactileEncoder(config, token_dim=tactile_expert_config.width)
+            self.hpt_tactile_encoder = VLAHptTactileEncoder(config, token_dim=tactile_expert_config.width)
             model_use_tactile_expert = True
         else:
             self.hpt_tactile_encoder = None
@@ -169,7 +169,7 @@ class FTP1Pytorch(nn.Module):
             tactile_expert_config = None
         self.use_tactile_expert_branch = model_use_tactile_expert
 
-        self.paligemma_with_expert = FTP1PaliGemmaWithExpertModel(
+        self.paligemma_with_expert = VLAPaliGemmaWithExpertModel(
             paligemma_config,
             action_expert_config,
             tactile_expert_config=tactile_expert_config,
@@ -222,7 +222,7 @@ class FTP1Pytorch(nn.Module):
         if self.use_tactile_expert_branch and self.paligemma_with_expert.gemma_tactile_expert is not None:
             self.paligemma_with_expert.gemma_tactile_expert.model.gradient_checkpointing = True
 
-        logging.info("Enabled gradient checkpointing for FTP1Pytorch model")
+        logging.info("Enabled gradient checkpointing for VLAPytorch model")
 
     def gradient_checkpointing_disable(self):
         """Disable gradient checkpointing."""
@@ -233,7 +233,7 @@ class FTP1Pytorch(nn.Module):
         if self.use_tactile_expert_branch and self.paligemma_with_expert.gemma_tactile_expert is not None:
             self.paligemma_with_expert.gemma_tactile_expert.model.gradient_checkpointing = False
 
-        logging.info("Disabled gradient checkpointing for FTP1Pytorch model")
+        logging.info("Disabled gradient checkpointing for VLAPytorch model")
 
     def is_gradient_checkpointing_enabled(self):
         """Check if gradient checkpointing is enabled."""
@@ -287,7 +287,7 @@ class FTP1Pytorch(nn.Module):
         if for_inference and attn_impl == "flash_attention_2":
             if not self._flash_attn_infer_fallback_logged:
                 logging.warning(
-                    "FTP1 sample_actions falls back to eager attention when model.attn_implementation=flash_attention_2 to keep validation stable."
+                    "VLA sample_actions falls back to eager attention when model.attn_implementation=flash_attention_2 to keep validation stable."
                 )
                 self._flash_attn_infer_fallback_logged = True
             return "eager"
@@ -365,7 +365,7 @@ class FTP1Pytorch(nn.Module):
             prepared.action_masks = prepared.action_masks > 0
         return prepared
 
-    def _validate_vlm_cache(self, cache: FTP1VLMCache, batch_size: int, device: torch.device) -> None:
+    def _validate_vlm_cache(self, cache: VLAVLMCache, batch_size: int, device: torch.device) -> None:
         device = torch.device(device)
         if cache.model_id != id(self):
             raise ValueError("VLM cache was created by a different model instance")
@@ -601,7 +601,7 @@ class FTP1Pytorch(nn.Module):
         return embs, pad_masks, att_masks, adarms_cond  # (B, N, D), (B, N), (B, N), (B, 1024)
 
     def embed_tactile(self, tactiles, tactile_function_areas, tactile_sensors):
-        """Embed tactile inputs using FTP1HptTactileEncoder."""
+        """Embed tactile inputs using VLAHptTactileEncoder."""
         if (
             not self.config.use_tactile_input
             or self.hpt_tactile_encoder is None
@@ -787,7 +787,7 @@ class FTP1Pytorch(nn.Module):
         else:
             pass
 
-        # Current FTP1 action branch:
+        # Current VLA action branch:
         # - suffix_embs are action tokens (+ optional state tokens for state_input_mode='action_expert'),
         # - timestep is injected via adarms_cond (not an explicit suffix token).
         action_active_tail_tokens = min(self.config.action_horizon, suffix_pad_masks.shape[1])
@@ -848,14 +848,14 @@ class FTP1Pytorch(nn.Module):
         noise=None,
         num_steps=10,
         *,
-        vlm_cache: FTP1VLMCache | None = None,
+        vlm_cache: VLAVLMCache | None = None,
         return_vlm_cache: bool = False,
         rtc_prefix_actions: Tensor | None = None,
-        flow_cache: FTP1FlowCache | None = None,
+        flow_cache: VLAFlowCache | None = None,
         return_flow_cache: bool = False,
         cache_vlm_hidden: bool = False,
         rtc_prefix_mask: Tensor | None = None,
-    ) -> Tensor | tuple[Tensor, FTP1VLMCache | FTP1FlowCache]:
+    ) -> Tensor | tuple[Tensor, VLAVLMCache | VLAFlowCache]:
         """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
         if isinstance(num_steps, bool) or not isinstance(num_steps, int) or num_steps < 1:
             raise ValueError(f"num_steps must be a positive integer, got {num_steps!r}")
@@ -997,7 +997,7 @@ class FTP1Pytorch(nn.Module):
                 use_cache=True,
             )
             if cache_vlm_hidden:
-                # Same valid-token mean as ftp1-policy-fs, from the existing VLM pass.
+                # Same valid-token mean as vla-policy-fs, from the existing VLM pass.
                 valid = prefix_pad_masks.bool()
                 if not valid.any(dim=1).all():
                     raise ValueError("Empty VLM prefix")
@@ -1083,19 +1083,17 @@ class FTP1Pytorch(nn.Module):
         if return_flow_cache:
             if x_split is None:
                 raise RuntimeError("The flow split boundary was not reached")
-            saved_vlm = FTP1VLMCache(
+            saved_vlm = VLAVLMCache(
                 past_key_values=vlm_past_key_values,
                 prefix_pad_masks=prefix_pad_masks.detach().clone(),
                 prefix_position_ids=prefix_position_ids.detach().clone(),
                 model_id=id(self),
                 pooled_hidden=pooled_hidden,
             )
-            return x_t, FTP1FlowCache(
-                saved_vlm, x_split, _snapshot_flow_observation(observation), split_time, num_steps
-            )
+            return x_t, VLAFlowCache(saved_vlm, x_split, _snapshot_flow_observation(observation), split_time, num_steps)
         if not return_vlm_cache:
             return x_t
-        return x_t, FTP1VLMCache(
+        return x_t, VLAVLMCache(
             past_key_values=vlm_past_key_values,
             prefix_pad_masks=prefix_pad_masks.detach(),
             prefix_position_ids=prefix_position_ids.detach(),

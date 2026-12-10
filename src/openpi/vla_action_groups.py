@@ -11,7 +11,7 @@ ACTION_GROUP_STATS_FILENAME_TEMPLATE = "action_group_frequency_stats_{split}.jso
 
 
 def zero_invalid_action_dims(values: torch.Tensor, action_masks: torch.Tensor | None) -> torch.Tensor:
-    """Keep invalid FTP1 action slots exactly zero in flow-matching inputs/outputs."""
+    """Keep invalid VLA action slots exactly zero in flow-matching inputs/outputs."""
     if action_masks is None:
         return values
     if action_masks.shape != values.shape:
@@ -26,7 +26,7 @@ def get_action_group_stats_path(assets_dir: str | pathlib.Path, split: str = "tr
     return pathlib.Path(assets_dir) / ACTION_GROUP_STATS_FILENAME_TEMPLATE.format(split=split)
 
 
-def get_ftp1_action_group_slices(
+def get_vla_action_group_slices(
     single_arm_action_rep_dim: int,
     arm_joints_dim: int,
     reserved_action_dim: int,

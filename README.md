@@ -1,10 +1,10 @@
-# FTP1 Dynamic RTC Refiner
+# Dynamic RTC Refiner
 
-FTP1 v17 的触觉 VLA 训练、RTC 动作更新和独立夹爪修复。仓库包含模型、数据加载、训练、权重加载以及 WebSocket 服务与执行接口。
+分段触觉 VLA 训练、RTC 异步动作更新和独立夹爪修复。仓库包含模型、数据加载、训练、权重加载以及 WebSocket 服务与执行接口。
 
 VLA 每个 chunk 输出 30 个动作。前 6 个 Euler 步使用起点图像、文本和机器人状态，后 4 步加入左右最近 6 帧触觉。同一 chunk 的 RTC 更新复用图文缓存和原始 `x(0.4)`，刷新触觉后重算后 4 步。
 
-![VLA、触觉、RTC 和夹爪修复](assets/diagrams/ftp1_v17_dit_rtc_fs_vector_zh.png)
+![VLA、触觉、RTC 和夹爪修复](assets/diagrams/dynamic_rtc_refiner_zh.png)
 
 ## 安装
 
@@ -28,18 +28,19 @@ ASSETS_BASE_DIR=/path/to/norm_assets \
 bash scripts/compute_norm_stats.sh
 ```
 
-从已有 VLA 权重微调 30,000 步。
+新建实验训练 30,000 步，默认不加载已有任务权重。
 
 ```bash
 DATA_DIR=/path/to/dataset \
 ASSETS_BASE_DIR=/path/to/norm_assets \
-PYTORCH_WEIGHT_PATH=/path/to/initial_vla_checkpoint \
 CHECKPOINT_BASE_DIR=/path/to/checkpoints \
-EXP_NAME=ftp1_v17_30k NUM_TRAIN_STEPS=30000 \
+EXP_NAME=dynamic_rtc_refiner_30k NUM_TRAIN_STEPS=30000 \
 bash scripts/train_vla.sh
 ```
 
 默认使用 8 张 GPU、全局 batch 192 和 bfloat16。可通过 `CUDA_VISIBLE_DEVICES`、`BATCH_SIZE` 调整设备和批量。设置 `PYTHON_BIN` 可以选择当前已安装的 Python 环境；使用 uv 环境时可先执行 `source .venv/bin/activate`。多数据集使用逗号分隔的 `DATA_DIRS`。
+
+默认所有参数重新初始化。若保留通用预训练图文骨干，设置 `VLM_PRETRAINED_PATH=/path/to/base_checkpoint`，只加载 VLM，动作专家和触觉部分仍重新初始化。该选项不能与任务 checkpoint 或续训同时使用。
 
 归一化和训练使用相同的数据目录及参数。模型保存目录采用零基训练步编号，完成 30,000 步对应 `29999`。训练时按去噪时间启用触觉，`t > 0.4` 关闭，`t <= 0.4` 开启。
 
@@ -62,7 +63,7 @@ bash scripts/train_gripper.sh
 ## 推理与执行
 
 ```bash
-uv run python scripts/serve_ftp1_daimon_policy.py \
+uv run python scripts/serve_policy.py \
   --checkpoint_dir /path/to/vla_checkpoint/29999 \
   --device cuda:0 --port 8000 --gripper-repair
 ```

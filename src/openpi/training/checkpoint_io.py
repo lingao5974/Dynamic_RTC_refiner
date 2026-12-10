@@ -12,8 +12,8 @@ import safetensors.torch
 import torch
 import tyro
 
-import openpi.models_pytorch.ftp1_model_config as ftp1_model_config
-import openpi.models_pytorch.ftp1_pytorch
+import openpi.models_pytorch.vla_model_config as vla_model_config
+import openpi.models_pytorch.vla_pytorch
 from openpi.norm_stats_utils import write_norm_stats_jsonable_with_override
 from openpi.shared.wandb_compat import wandb
 
@@ -164,8 +164,8 @@ def _detach_tactile_tokenizers_for_checkpoint_io(
 ) -> list[tuple[torch.nn.Module, torch.nn.ModuleDict]]:
     """Temporarily remove tactile tokenizer ModuleDicts before safetensors save/load.
 
-    FTP1 checkpoints persist student tokenizers separately under ``hpt_tokenizer/`` to
-    avoid inflating ``model.safetensors``. FTP checkpoints historically still embedded EMA
+    VLA checkpoints persist student tokenizers separately under ``hpt_tokenizer/`` to
+    avoid inflating ``model.safetensors``. VLA checkpoints historically still embedded EMA
     teacher tokenizers in ``model.safetensors``. During ``load_state_dict(strict=False)``,
     those EMA tokenizer tensors become noisy ``unexpected_keys`` if the live model has a
     different tokenizer inventory. Detaching both student and EMA tokenizer ModuleDicts
@@ -229,10 +229,10 @@ def _pop_state_dict_prefix(
 def _sync_ema_tactile_teacher_from_student(model_to_load: torch.nn.Module) -> dict[str, int]:
     """Copy loaded student tactile target-encoder weights into EMA teacher modules.
 
-    Old non-FTP checkpoints do not serialize ema_hpt_tactile_encoder.*. When enabling FTP from those checkpoints,
+    Old non-VLA checkpoints do not serialize ema_hpt_tactile_encoder.*. When enabling VLA from those checkpoints,
     initialize the EMA target encoder from the loaded student tactile encoder for modules that affect encoded values.
-    Function-area embeddings are intentionally absent from the EMA teacher: area identity is an FTP condition,
-    not an FTP target.
+    Function-area embeddings are intentionally absent from the EMA teacher: area identity is an VLA condition,
+    not an VLA target.
     """
     student_hpt = getattr(model_to_load, "hpt_tactile_encoder", None)
     ema_hpt = getattr(model_to_load, "ema_hpt_tactile_encoder", None)
@@ -268,7 +268,7 @@ def _sync_ema_tactile_teacher_from_student(model_to_load: torch.nn.Module) -> di
 
 
 def unwrap_runtime_model(model: torch.nn.Module) -> torch.nn.Module:
-    """Unwrap torch.compile / DDP wrappers to reach the base FTP1 model."""
+    """Unwrap torch.compile / DDP wrappers to reach the base VLA model."""
     model_unwrapped = _unwrap_compile_model(model)
     if isinstance(model_unwrapped, torch.nn.parallel.DistributedDataParallel):
         model_unwrapped = model_unwrapped.module
@@ -295,7 +295,7 @@ def get_matching_checkpoint_parameter_names(model: torch.nn.Module, checkpoint_p
 
 
 def resolve_model_safetensors_path(checkpoint_dir: str | os.PathLike[str]) -> pathlib.Path:
-    """Resolve a direct checkpoint or the latest FTP1 step directory to model.safetensors."""
+    """Resolve a direct checkpoint or the latest VLA step directory to model.safetensors."""
     checkpoint_dir = pathlib.Path(checkpoint_dir)
     direct_path = checkpoint_dir / "model.safetensors"
     if direct_path.exists():
@@ -461,7 +461,7 @@ def load_partial_weights(model: torch.nn.Module, checkpoint_path: str, strict: b
     return len(loaded_keys), len(skipped_keys), len(missing_keys)
 
 
-def save_ftp1_hpt_checkpoint(
+def save_vla_hpt_checkpoint(
     model,
     optimizer,
     global_step,
@@ -472,7 +472,7 @@ def save_ftp1_hpt_checkpoint(
 ):
     """Save a checkpoint with model state, optimizer state, and metadata.
 
-    For FTP1 models, hpt_tactile_encoder.tokenizers are saved separately in hpt_tokenizer/ directory.
+    For VLA models, hpt_tactile_encoder.tokenizers are saved separately in hpt_tokenizer/ directory.
     Other model weights are saved in model.safetensors.
 
     Args:
@@ -573,7 +573,7 @@ def save_ftp1_hpt_checkpoint(
 
         # Save train config as JSON (excluding non-serializable fields)
         train_config_dict = {}
-        # Save all serializable fields from TrainConfig (including FTP1TrainConfig specific fields)
+        # Save all serializable fields from TrainConfig (including VLATrainConfig specific fields)
         for field in dataclasses.fields(config):
             field_name = field.name
             field_value = getattr(config, field_name)
@@ -674,7 +674,7 @@ def save_ftp1_hpt_checkpoint(
 
 
 def serialize_train_config_for_comparison(config):
-    """Serialize train config to dict for comparison (same logic as save_ftp1_hpt_checkpoint).
+    """Serialize train config to dict for comparison (same logic as save_vla_hpt_checkpoint).
 
     Args:
         config: TrainConfig instance
@@ -683,7 +683,7 @@ def serialize_train_config_for_comparison(config):
         dict: Serialized config dictionary
     """
     train_config_dict = {}
-    # Save all serializable fields from TrainConfig (including FTP1TrainConfig specific fields)
+    # Save all serializable fields from TrainConfig (including VLATrainConfig specific fields)
     for field in dataclasses.fields(config):
         field_name = field.name
         field_value = getattr(config, field_name)
@@ -710,10 +710,10 @@ def serialize_train_config_for_comparison(config):
 
 
 def serialize_model_config_for_comparison(model_config):
-    """Serialize model config to dict for comparison (same logic as save_ftp1_hpt_checkpoint).
+    """Serialize model config to dict for comparison (same logic as save_vla_hpt_checkpoint).
 
     Args:
-        model_config: FTP1ModelConfig instance
+        model_config: VLAModelConfig instance
 
     Returns:
         dict: Serialized model config dictionary
@@ -928,7 +928,7 @@ def check_train_config_consistency(
     return True
 
 
-def _load_ftp1_model_weights(
+def _load_vla_model_weights(
     model,
     ckpt_dir: pathlib.Path,
     device: str | torch.device = "cuda",
@@ -936,7 +936,7 @@ def _load_ftp1_model_weights(
     load_hpt_tokenizers_strict: bool = True,
     allow_partial_load: bool = False,
 ):
-    """Load FTP1 model weights from checkpoint directory.
+    """Load VLA model weights from checkpoint directory.
 
     This is a helper function that loads model weights (model.safetensors and hpt_tokenizer)
     from a checkpoint directory. It handles the temporary removal of tokenizers during loading.
@@ -982,7 +982,7 @@ def _load_ftp1_model_weights(
     try:
         if allow_partial_load:
             logging.warning(
-                "FTP1 partial checkpoint loading is enabled; only matching names/shapes "
+                "VLA partial checkpoint loading is enabled; only matching names/shapes "
                 f"will be loaded from {safetensors_path}"
             )
             load_partial_weights(model_to_load, str(safetensors_path), strict=False)
@@ -1037,7 +1037,7 @@ def _load_ftp1_model_weights(
             logging.info(f"Loaded {num_loaded} HPT tokenizers, skipped {num_missing} missing tokenizer checkpoints")
 
         # For old checkpoints, EMA tactile teacher weights are not serialized separately.
-        # In that case, mirror loaded student target-encoder weights needed for FTP targets.
+        # In that case, mirror loaded student target-encoder weights needed for VLA targets.
         if not _checkpoint_has_prefix(safetensors_path, "ema_hpt_tactile_encoder.tokenizers."):
             sync_stats = _sync_ema_tactile_teacher_from_student(model_to_load)
             if sync_stats["tokenizers_synced"] > 0 or sync_stats["modules_synced"] > 0:
@@ -1143,7 +1143,7 @@ def print_model_statistics(model: torch.nn.Module):
     """Print detailed model statistics in a formatted table.
 
     Args:
-        model: FTP1Pytorch model instance
+        model: VLAPytorch model instance
     """
     stats = []
 
@@ -1365,7 +1365,7 @@ def print_model_statistics(model: torch.nn.Module):
     logging.info("=" * len(header) + "\n")
 
 
-def load_ftp1_model(
+def load_vla_model(
     checkpoint_dir: pathlib.Path,
     tactile_input_config_file: str | None = None,
     device: str | torch.device = "cuda",
@@ -1374,10 +1374,10 @@ def load_ftp1_model(
     load_hpt_tokenizers_strict: bool = True,
     allow_partial_load: bool = False,
 ):
-    """Load FTP1 model from checkpoint directory.
+    """Load VLA model from checkpoint directory.
 
     This function loads the model_config.json from the checkpoint directory, handles
-    tactile_input_config_file, and creates the corresponding FTP1 PyTorch model.
+    tactile_input_config_file, and creates the corresponding VLA PyTorch model.
 
     Args:
         checkpoint_dir: Directory containing checkpoints. Can be:
@@ -1393,8 +1393,8 @@ def load_ftp1_model(
             tokenizer files and skip missing ones with warnings.
 
     Returns:
-        model: The created FTP1 PyTorch model
-        model_config: The loaded FTP1ModelConfig instance
+        model: The created VLA PyTorch model
+        model_config: The loaded VLAModelConfig instance
         ckpt_dir: The specific checkpoint step directory used
     """
     checkpoint_dir = pathlib.Path(checkpoint_dir)
@@ -1452,43 +1452,43 @@ def load_ftp1_model(
         tokenizer_config_dict = dict(model_config_dict["tactile_tokenizer_config"])
         tokenizer_config_dict.pop("group_area_encoding", None)
         tokenizer_config_dict.pop("use_shared_chunk", None)
-        tokenizer_config_dict = ftp1_model_config.filter_dataclass_config_kwargs(
-            ftp1_model_config.FTP1TactileTokenizerConfig,
+        tokenizer_config_dict = vla_model_config.filter_dataclass_config_kwargs(
+            vla_model_config.VLATactileTokenizerConfig,
             tokenizer_config_dict,
-            context="FTP1TactileTokenizerConfig",
+            context="VLATactileTokenizerConfig",
         )
-        model_config_dict["tactile_tokenizer_config"] = ftp1_model_config.FTP1TactileTokenizerConfig(
+        model_config_dict["tactile_tokenizer_config"] = vla_model_config.VLATactileTokenizerConfig(
             **tokenizer_config_dict
         )
-    model_config_dict = ftp1_model_config.filter_dataclass_config_kwargs(
-        ftp1_model_config.FTP1ModelConfig,
+    model_config_dict = vla_model_config.filter_dataclass_config_kwargs(
+        vla_model_config.VLAModelConfig,
         model_config_dict,
-        context="FTP1ModelConfig",
+        context="VLAModelConfig",
     )
-    if "future_tactile_prediction" in model_config_dict and hasattr(ftp1_model_config, "FutureTactilePredictionConfig"):
+    if "future_tactile_prediction" in model_config_dict and hasattr(vla_model_config, "FutureTactilePredictionConfig"):
         future_tactile_cfg = model_config_dict["future_tactile_prediction"]
         if isinstance(future_tactile_cfg, dict):
             future_tactile_cfg = dict(future_tactile_cfg)
             if "branch_mode" in future_tactile_cfg and "attention_fusion" not in future_tactile_cfg:
                 future_tactile_cfg["attention_fusion"] = future_tactile_cfg.pop("branch_mode") == "attention_fusion"
-            model_config_dict["future_tactile_prediction"] = ftp1_model_config.FutureTactilePredictionConfig(
+            model_config_dict["future_tactile_prediction"] = vla_model_config.FutureTactilePredictionConfig(
                 **future_tactile_cfg
             )
 
-    # Create FTP1ModelConfig instance
-    model_config = ftp1_model_config.FTP1ModelConfig(**model_config_dict)
+    # Create VLAModelConfig instance
+    model_config = vla_model_config.VLAModelConfig(**model_config_dict)
 
     # Create model or use provided model
     if model is None:
-        model = openpi.models_pytorch.ftp1_pytorch.FTP1Pytorch(model_config).to(device)
-        logging.info(f"Created FTP1 model from checkpoint config at {ckpt_dir}")
+        model = openpi.models_pytorch.vla_pytorch.VLAPytorch(model_config).to(device)
+        logging.info(f"Created VLA model from checkpoint config at {ckpt_dir}")
     else:
         model = model.to(device)
         logging.info("Using provided model instance; loading checkpoint weights/tokenizers into it")
 
     # Load model weights from checkpoint
     logging.info("Loading model weights from checkpoint...")
-    _load_ftp1_model_weights(
+    _load_vla_model_weights(
         model,
         ckpt_dir,
         device,
@@ -1500,7 +1500,7 @@ def load_ftp1_model(
     return model, model_config, ckpt_dir
 
 
-def get_ftp1_latest_checkpoint_step(checkpoint_dir, device: str | torch.device = "cuda"):
+def get_vla_latest_checkpoint_step(checkpoint_dir, device: str | torch.device = "cuda"):
     # Check if checkpoint_dir is a direct step directory (contains model.safetensors)
     if (checkpoint_dir / "model.safetensors").exists():
         ckpt_dir = checkpoint_dir
@@ -1532,11 +1532,11 @@ def get_ftp1_latest_checkpoint_step(checkpoint_dir, device: str | torch.device =
     return latest_step, ckpt_dir
 
 
-def load_ftp1_hpt_checkpoint(model, optimizer, checkpoint_dir, device, global_step=None):
-    """Load FTP1 checkpoint with separate HPT tokenizer loading.
+def load_vla_hpt_checkpoint(model, optimizer, checkpoint_dir, device, global_step=None):
+    """Load VLA checkpoint with separate HPT tokenizer loading.
 
     This function loads model weights, optimizer state, and metadata from a checkpoint.
-    It reuses load_ftp1_model to handle model creation if needed, but typically
+    It reuses load_vla_model to handle model creation if needed, but typically
     the model is already created, so this function just loads the weights.
 
     Args:
@@ -1554,7 +1554,7 @@ def load_ftp1_hpt_checkpoint(model, optimizer, checkpoint_dir, device, global_st
     checkpoint_dir = pathlib.Path(checkpoint_dir)
 
     if global_step is None:
-        latest_step, ckpt_dir = get_ftp1_latest_checkpoint_step(checkpoint_dir, device)
+        latest_step, ckpt_dir = get_vla_latest_checkpoint_step(checkpoint_dir, device)
     else:
         latest_step = global_step
         ckpt_dir = checkpoint_dir / f"{global_step}"
@@ -1565,7 +1565,7 @@ def load_ftp1_hpt_checkpoint(model, optimizer, checkpoint_dir, device, global_st
 
     try:
         # Load model weights (reuse shared function)
-        _load_ftp1_model_weights(model, ckpt_dir, device)
+        _load_vla_model_weights(model, ckpt_dir, device)
 
         # Load optimizer state
         logging.info("Loading optimizer state...")

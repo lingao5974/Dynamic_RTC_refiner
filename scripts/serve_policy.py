@@ -20,7 +20,7 @@ for _path in (
 
 from openpi.daimon_action_layout import DAIMON_TACTILE_RTC_ACTION_COLUMNS  # noqa: E402
 from openpi.daimon_action_layout import DAIMON_TACTILE_RTC_LAYOUT_VERSION  # noqa: E402
-from openpi.daimon_action_layout import get_daimon_ftp1_layout_indices  # noqa: E402
+from openpi.daimon_action_layout import get_daimon_vla_layout_indices  # noqa: E402
 
 
 def _positive_int(value: str) -> int:
@@ -103,14 +103,14 @@ def _validate_tactile_rtc_model_contract(model_config) -> None:
 
 def main() -> None:
     # Keep heavyweight model/training imports out of module scope so the request
-    # protocol can be unit-tested without constructing the FTP runtime.
-    from openpi.models_pytorch.ftp1_model_config import FTP1_RESERVED_ACTION_DIM
-    from openpi.models_pytorch.ftp1_model_config import FTP1_SINGLE_ARM_ACTION_REP_DIM
-    from openpi.policies import FTP1InferenceWrapper
+    # protocol can be unit-tested without constructing the VLA runtime.
+    from openpi.models_pytorch.vla_model_config import VLA_RESERVED_ACTION_DIM
+    from openpi.models_pytorch.vla_model_config import VLA_SINGLE_ARM_ACTION_REP_DIM
+    from openpi.policies import VLAInferenceWrapper
     from openpi.serving.websocket_policy_server import WebsocketPolicyServer
     from openpi.training.runtime import init_logging
 
-    parser = argparse.ArgumentParser("Serve an FTP1 checkpoint over the openpi websocket protocol.")
+    parser = argparse.ArgumentParser("Serve an VLA checkpoint over the openpi websocket protocol.")
     parser.add_argument("--checkpoint_dir", required=True, help="Checkpoint step dir or parent checkpoint dir.")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8000)
@@ -133,7 +133,7 @@ def main() -> None:
     args = parser.parse_args()
 
     init_logging()
-    wrapper = FTP1InferenceWrapper(
+    wrapper = VLAInferenceWrapper(
         checkpoint_dir=args.checkpoint_dir,
         domain_name=args.domain_name,
         tactile_input_config_file=args.tactile_input_config_file,
@@ -161,14 +161,14 @@ def main() -> None:
         "single_arm_action_rep_dim",
         args.single_arm_action_rep_dim,
         saved_contract,
-        fallback=FTP1_SINGLE_ARM_ACTION_REP_DIM,
+        fallback=VLA_SINGLE_ARM_ACTION_REP_DIM,
         cast=int,
     )
     reserved_action_dim = _resolve_checkpoint_contract_value(
         "reserved_action_dim",
         args.reserved_action_dim,
         saved_contract,
-        fallback=FTP1_RESERVED_ACTION_DIM,
+        fallback=VLA_RESERVED_ACTION_DIM,
         cast=int,
     )
     _validate_daimon_action_joint_rep(action_joint_rep)
@@ -188,7 +188,7 @@ def main() -> None:
             f"2*single_arm_action_rep_dim+9+reserved_action_dim={expected_action_dim}"
         )
     metadata = {
-        "policy": "ftp1_daimon_tactile_rtc",
+        "policy": "dynamic_rtc_refiner",
         "checkpoint_dir": str(wrapper.ckpt_dir),
         "domain_name": args.domain_name,
         "action_dim": wrapper.get_action_dim(),
@@ -205,7 +205,7 @@ def main() -> None:
         "daimon_action_layout_version": expected_layout_version,
         "daimon_action_columns": list(DAIMON_TACTILE_RTC_ACTION_COLUMNS),
     }
-    from openpi.policies.daimon_tactile_rtc_policy import FTP1DaimonTactileRTCPolicy
+    from openpi.policies.daimon_tactile_rtc_policy import VLADaimonTactileRTCPolicy
 
     metadata.update(
         {
@@ -220,7 +220,7 @@ def main() -> None:
         }
     )
     if args.gripper_repair:
-        _, (gripper_slot,) = get_daimon_ftp1_layout_indices(single_arm_action_rep_dim)
+        _, (gripper_slot,) = get_daimon_vla_layout_indices(single_arm_action_rep_dim)
         wrapper.require_normalization(
             ("state", "actions"),
             feature_indices={"state": gripper_slot, "actions": gripper_slot},
@@ -228,7 +228,7 @@ def main() -> None:
         )
         metadata.update(gripper_repair=True, gripper_slot=gripper_slot)
     policy_factory = partial(
-        FTP1DaimonTactileRTCPolicy,
+        VLADaimonTactileRTCPolicy,
         wrapper,
         single_arm_action_rep_dim=single_arm_action_rep_dim,
         gripper_repair=args.gripper_repair,

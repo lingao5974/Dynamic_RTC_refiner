@@ -1,11 +1,15 @@
 ---
 name: daimon-indexed-vtla
-description: Maintain FTP1 v17 tactile VLA training, normalization, staged denoising and cached RTC inference.
+description: Maintain VLA v17 tactile VLA training, normalization, staged denoising and cached RTC inference.
 ---
 
-# FTP1 触觉 VLA 与 RTC
+# VLA 触觉 VLA 与 RTC
 
 安装和可复制训练命令统一维护在根目录 [README](../../../README.md)。训练入口为 `scripts/train_vla.sh`，归一化入口为 `scripts/compute_norm_stats.sh`。不依赖其他工作区仓库。
+
+对外项目名为 Dynamic RTC Refiner，配置名及输出目录前缀为 `dynamic_rtc_refiner`，模型 Python 标识符使用 VLA。改名不改变 state_dict 参数键、动作布局版本或归一化语义。旧配置名和旧服务标识仅作为读取兼容别名保留。
+
+新训练默认全部随机初始化、不加载任务 checkpoint。`VLM_PRETRAINED_PATH` 只初始化图文骨干：通过 `read_vlm_state` 严格校验全部 VLM 键和形状，再加载至 PaliGemma 内部模型；动作专家、触觉专家、触觉编码器与适配层保留随机初始化。它不能和任务 checkpoint 或 RESUME 同时使用。训练日志必须记录实际初始化模式，不能将加载旧任务权重的微调称为从头训练。
 
 ## 模型与训练约定
 
@@ -29,19 +33,19 @@ LeRobot v3 读取逻辑在 `src/openpi/lerobot_v3_rtc.py`：必须按 `meta/epis
 
 ## 修改入口
 
-- `src/openpi/models_pytorch/ftp1_pytorch.py`：`_embed_flow_tactile`、`sample_actions`、split 缓存。
-- `src/openpi/models_pytorch/ftp1_gemma_pytorch.py`：共享专家与冻结 VLM 的相同配置。
+- `src/openpi/models_pytorch/vla_pytorch.py`：`_embed_flow_tactile`、`sample_actions`、split 缓存。
+- `src/openpi/models_pytorch/vla_gemma_pytorch.py`：共享专家与冻结 VLM 的相同配置。
 - `src/openpi/training/trainer.py`：实际 PyTorch 训练、恢复与验证。
-- `src/openpi/training/config.py`：保留 FTP1 配置与归一化兼容字段。
-- `src/openpi/policies/ftp1_inference_wrapper.py`：权重、预处理、反归一化。
+- `src/openpi/training/config.py`：保留 VLA 配置与归一化兼容字段。
+- `src/openpi/policies/vla_inference_wrapper.py`：权重、预处理、反归一化。
 - `src/openpi/policies/daimon_tactile_rtc_policy.py`：服务缓存和前缀协议。
-- `scripts/serve_ftp1_daimon_policy.py`：正常 WebSocket 部署入口。
+- `scripts/serve_policy.py`：正常 WebSocket 部署入口。
 
 ## 清理与验证约定
 
-训练器已从历史脚本内部移入 `openpi.training`。只保留 FTP1 训练实际依赖，禁止重新引入 Pi0/FAST 训练菜单、仿真基准和机器专用路径。
+训练器已从历史脚本内部移入 `openpi.training`。只保留 VLA 训练实际依赖，禁止重新引入 Pi0/FAST 训练菜单、仿真基准和机器专用路径。
 
-Tyro 的多预设菜单至少需要两个预设。精简为单个 FTP1 配置后，`config.cli()` 使用单 dataclass 解析，并兼容启动器原有的 `ftp1` 前缀；不能继续调用多预设菜单函数，否则训练入口会在解析参数时断言失败。
+Tyro 的多预设菜单至少需要两个预设。精简为单个 VLA 配置后，`config.cli()` 使用单 dataclass 解析，并兼容历史前缀；不能继续调用多预设菜单函数，否则训练入口会在解析参数时断言失败。
 
 测试、调试脚本与运行结果不随源码发布；修改前保留仓库外备份，修改后使用归档测试验证缓存、6+4 步、训练门控、前缀、动作单位、正常服务入口及夹爪交接。根目录执行 `ruff check .`、`ruff format --check .` 和脚本 `--help`。离线回放入口 `scripts/eval_daimon_tactile_rtc.py` 可验证实际 checkpoint；离线通过不代表真机验证。
 

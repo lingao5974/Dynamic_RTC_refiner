@@ -9,7 +9,9 @@ description: Maintain VLA v17 tactile VLA training, normalization, staged denois
 
 `requirements.txt` 是供 Conda 环境中 pip 安装的运行依赖清单，包含两个本地可编辑包，由 `uv export --frozen --no-dev --no-hashes --output-file requirements.txt` 从开发锁文件导出。修改依赖后同时更新 uv.lock 和该清单，用户安装流程只使用 Conda 和 pip。
 
-训练配置统一写在 `.env.train`（Git 忽略，模板 `.env.train.example`）。对外入口 `bash train_vla.sh` 自动计算归一化，再调用内部 `scripts/train_vla.sh`。数据、初始权重、输出目录只在本地配置填写，发布代码不保留机器路径。运行中的任务使用源码快照，不受 README 或根目录启动脚本调整影响。
+训练配置统一写在 `.env.train`（Git 忽略，模板 `.env.train.example`）。三个独立入口依次为 `bash compute_norm_stats.sh`、`bash train_vla.sh`、`bash train_gripper.sh`。归一化只由第一个入口计算；VLA 启动前检查已有归一化，不能隐式重算。默认 VLA 为 8 卡、全局 batch 184（每卡 23）、总计 100000 步，最终索引 99999。数据、初始权重、输出目录只在本地配置填写，发布代码不保留机器路径。运行中的任务使用源码快照，不受 README 或根目录启动脚本调整影响。
+
+断点续训使用 `bash train_vla.sh --resume`，保持数据、归一化、batch、RUN_DIR 和 EXP_NAME 不变。根入口清除初始任务权重和 VLM 初始化路径，内部恢复最近完整 checkpoint 的模型、优化器、计步；忽略半写入目录。保存的 `global_step` 是已完成更新的索引，加载后返回 `global_step + 1`，避免重复执行保存时的更新。NUM_TRAIN_STEPS 是最终总更新数，不是本次额外更新数。夹爪同理使用 `bash train_gripper.sh --resume`，从原输出目录的 last.pt 恢复。
 
 对外项目名为 Dynamic RTC Refiner，配置名及输出目录前缀为 `dynamic_rtc_refiner`，模型 Python 标识符使用 VLA。改名不改变 state_dict 参数键、动作布局版本或归一化语义。旧配置名和旧服务标识仅作为读取兼容别名保留。
 

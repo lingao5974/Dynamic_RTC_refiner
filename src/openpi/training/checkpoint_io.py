@@ -1549,7 +1549,7 @@ def load_vla_hpt_checkpoint(model, optimizer, checkpoint_dir, device, global_ste
         global_step: The step number to load the checkpoint from. If None, will load the latest checkpoint.
 
     Returns:
-        global_step: The step number of the loaded checkpoint
+        The next optimizer update index (the saved step has already completed).
     """
     checkpoint_dir = pathlib.Path(checkpoint_dir)
 
@@ -1593,7 +1593,7 @@ def load_vla_hpt_checkpoint(model, optimizer, checkpoint_dir, device, global_ste
         global_step = metadata.get("global_step", latest_step)
         logging.info(f"Loaded checkpoint from step {global_step}")
 
-        return global_step
+        return global_step + 1
 
     except Exception as e:
         logging.error(f"Error loading checkpoint: {e}")

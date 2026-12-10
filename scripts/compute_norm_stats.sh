@@ -74,4 +74,11 @@ COMPUTE_ARGS=(
 if [ -n "${lerobot_video_backend}" ]; then
   COMPUTE_ARGS+=(--lerobot_video_backend=${lerobot_video_backend})
 fi
-"${python_bin}" scripts/compute_norm_stats.py "${COMPUTE_ARGS[@]}"
+COMMAND=("${python_bin}" scripts/compute_norm_stats.py "${COMPUTE_ARGS[@]}")
+if [[ "${DRY_RUN:-false}" == true ]]; then
+  printf 'Dry-run command:'
+  printf ' %q' "${COMMAND[@]}"
+  printf '\n'
+  exit 0
+fi
+exec "${COMMAND[@]}"

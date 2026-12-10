@@ -11,7 +11,7 @@ cd "${REPO_ROOT}"
 
 repo_id="${REPO_ID:-daimon_tactile_rtc}"
 config_name="${CONFIG_NAME:-dynamic_rtc_refiner}"
-exp_name="${EXP_NAME:-dynamic_rtc_refiner_30k}"
+exp_name="${EXP_NAME:-dynamic_rtc_refiner_100k}"
 python_bin="${PYTHON_BIN:-python}"
 
 
@@ -33,8 +33,8 @@ export XLA_PYTHON_CLIENT_PREALLOCATE="${XLA_PYTHON_CLIENT_PREALLOCATE:-false}"
 export HYDRA_FULL_ERROR=1
 export PYTHONPATH="${REPO_ROOT}/src:${REPO_ROOT}/packages/openpi-client/src:${PYTHONPATH:-}"
 
-batch_size="${BATCH_SIZE:-192}"
-num_train_steps="${NUM_TRAIN_STEPS:-30000}"
+batch_size="${BATCH_SIZE:-184}"
+num_train_steps="${NUM_TRAIN_STEPS:-100000}"
 log_interval="${LOG_INTERVAL:-500}"
 val_interval="${VAL_INTERVAL:-50000}"
 save_interval="${SAVE_INTERVAL:-20000}"

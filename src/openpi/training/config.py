@@ -246,7 +246,7 @@ class TrainConfig:
     # (Useful when val is I/O heavy and you want different parallelism than training.)
     val_num_workers: int = 2
     # Number of train steps (batches) to run.
-    num_train_steps: int = 30_000
+    num_train_steps: int = 100_000
 
     # How often (in steps) to log training metrics.
     log_interval: int = 100
@@ -736,7 +736,7 @@ def check_norm_params_snapshot_matches(
 # Use `get_config` if you need to get a config by name in your code.
 _CONFIGS = [
     VLATrainConfig(
-        name="dynamic_rtc_refiner", model=VLAModelConfig(action_horizon=VLA_ACTION_HORIZON), num_train_steps=30_000
+        name="dynamic_rtc_refiner", model=VLAModelConfig(action_horizon=VLA_ACTION_HORIZON), num_train_steps=100_000
     ),
 ]
 

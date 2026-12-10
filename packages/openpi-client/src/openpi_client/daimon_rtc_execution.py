@@ -1,9 +1,9 @@
 """Execute one v17 chunk. Only the control thread owns the cursor and writes to the driver."""
 
-import logging
-import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import logging
+import time
 
 import numpy as np
 

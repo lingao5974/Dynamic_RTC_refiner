@@ -142,7 +142,7 @@ def make_raw_dataset(
 
 def main():
     parser = argparse.ArgumentParser(__doc__)
-    parser.add_argument("--data_dir", default="/workspace/mnt/lingao/data/sl_tactile/sl_tactile/test_chip")
+    parser.add_argument("--data_dir", default="data")
     parser.add_argument("--episode", default=None)
     parser.add_argument("--frame", type=int, default=0)
     parser.add_argument("--prompt", default="Manipulate the chip using visual and tactile feedback.")
@@ -153,7 +153,7 @@ def main():
     parser.add_argument("--update_steps", type=int, nargs="*", default=[10, 20])
     parser.add_argument("--delay", type=int, default=3)
     parser.add_argument("--num_inference_steps", type=int, default=10)
-    parser.add_argument("--output", type=Path, default=Path("debug/daimon_tactile_rtc_eval.npz"))
+    parser.add_argument("--output", type=Path, default=Path("outputs/daimon_tactile_rtc_eval.npz"))
     args = parser.parse_args()
     if (args.checkpoint_dir is None) == (args.host is None):
         parser.error("Provide exactly one of --checkpoint_dir or --host")

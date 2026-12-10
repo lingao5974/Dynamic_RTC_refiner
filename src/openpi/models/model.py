@@ -17,7 +17,6 @@ import orbax.checkpoint as ocp
 import safetensors
 import torch
 
-from openpi.models_pytorch import pi0_pytorch
 from openpi.shared import image_tools
 import openpi.shared.array_typing as at
 
@@ -136,6 +135,7 @@ class Observation(Generic[ArrayT]):
     # Training targets. Only the committed prefix enters RTC as clean actions;
     # the postfix is noised by flow matching and supplies the supervised target.
     actions: at.Float[ArrayT, "*b Ta d"] | None = None
+
     @classmethod
     def from_dict(cls, data: at.PyTree[ArrayT]) -> "Observation[ArrayT]":
         """This method defines the mapping between unstructured data (i.e., nested dict) to the structured Observation format."""
@@ -314,7 +314,9 @@ class BaseModelConfig(abc.ABC):
 
     def load_pytorch(self, train_config, weight_path: str):
         logger.info(f"train_config: {train_config}")
-        model = pi0_pytorch.PI0Pytorch(config=train_config.model)
+        from openpi.models_pytorch.ftp1_pytorch import FTP1Pytorch
+
+        model = FTP1Pytorch(config=train_config.model)
         safetensors.torch.load_model(model, weight_path)
         return model
 

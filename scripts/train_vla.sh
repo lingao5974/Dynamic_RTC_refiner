@@ -1,0 +1,386 @@
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "$#" -ne 0 ]; then
+  echo "This launcher uses environment variables. Example: NUM_TRAIN_STEPS=2 bash $0" >&2
+  exit 2
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${REPO_ROOT}"
+
+repo_id="daimon_tactile_rtc_contact_v16"
+exp_name="${EXP_NAME:-daimon_tactile_rtc_late_touch_v17}"
+python_bin="${PYTHON_BIN:-python}"
+
+
+# 必须和 compute_norm_stats.sh 中使用的数据集列表保持一致。
+LEROBOT_DATA_DIRS=()
+
+checkpoint_base_dir="${CHECKPOINT_BASE_DIR:-${REPO_ROOT}/checkpoints}"
+assets_base_dir="${ASSETS_BASE_DIR:-${REPO_ROOT}/assets}"
+cuda_visible_devices="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
+nnodes="${NNODES:-1}"
+node_rank="${NODE_RANK:-0}"
+master_addr="${MASTER_ADDR:-}"
+master_port="${MASTER_PORT:-29500}"
+rdzv_timeout="${RDZV_TIMEOUT:-3600}"
+export OPENPI_DATA_HOME="${OPENPI_DATA_HOME:-${HOME}/.cache/openpi}"
+export CUDA_VISIBLE_DEVICES="${cuda_visible_devices}"
+export JAX_PLATFORMS="${JAX_PLATFORMS:-cpu}"
+export XLA_PYTHON_CLIENT_PREALLOCATE="${XLA_PYTHON_CLIENT_PREALLOCATE:-false}"
+export HYDRA_FULL_ERROR=1
+export PYTHONPATH="${REPO_ROOT}/src:${REPO_ROOT}/packages/openpi-client/src:${PYTHONPATH:-}"
+
+batch_size="${BATCH_SIZE:-192}"
+num_train_steps="${NUM_TRAIN_STEPS:-30000}"
+log_interval="${LOG_INTERVAL:-500}"
+val_interval="${VAL_INTERVAL:-50000}"
+save_interval="${SAVE_INTERVAL:-20000}"
+keep_period="${KEEP_PERIOD:-10000}"
+max_episode_cache_size="${MAX_EPISODE_CACHE_SIZE:-4}"
+daimon_video_backend="${DAIMON_VIDEO_BACKEND:-opencv}"
+lerobot_video_tolerance_s="${LEROBOT_VIDEO_TOLERANCE_S:-0.02}"
+lerobot_video_backend="${LEROBOT_VIDEO_BACKEND:-pyav}"
+use_episode_batch_sampler="${USE_EPISODE_BATCH_SAMPLER:-false}"
+num_workers="${NUM_WORKERS:-8}"
+val_num_workers="${VAL_NUM_WORKERS:-0}"
+episode_batch_sampler_group_by="${EPISODE_BATCH_SAMPLER_GROUP_BY:-dataset}"
+episode_batch_sampler_group_alpha="${EPISODE_BATCH_SAMPLER_GROUP_ALPHA:-1.0}"
+use_torch_compile="${USE_TORCH_COMPILE:-false}"
+gradient_checkpointing_enable="${GRADIENT_CHECKPOINTING_ENABLE:-true}"
+use_wandb="${USE_WANDB:-false}"
+resume="${RESUME:-false}"
+overwrite="${OVERWRITE:-false}"
+freeze_vlm="${FREEZE_VLM:-false}"
+enable_file_log="${ENABLE_FILE_LOG:-true}"
+allow_daimon_layout_migration="${ALLOW_DAIMON_LAYOUT_MIGRATION:-true}"
+default_pytorch_weight_path=""
+if [ "${resume}" = "true" ] && [ -z "${PYTORCH_WEIGHT_PATH+x}" ]; then
+  # Resume restores this experiment's model/optimizer/global_step. Do not also
+  # inject the default initialization checkpoint.
+  pytorch_weight_path=""
+else
+  # The "-" form preserves an explicitly empty PYTORCH_WEIGHT_PATH.
+  if [ "${PYTORCH_WEIGHT_PATH+x}" ]; then
+    pytorch_weight_path="${PYTORCH_WEIGHT_PATH}"
+  else
+    pytorch_weight_path="${default_pytorch_weight_path}"
+  fi
+fi
+
+trim_spaces() {
+  local value="$1"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  printf '%s' "${value}"
+}
+
+count_visible_cuda_devices() {
+  local devices
+  local count
+  devices="$(trim_spaces "$1")"
+  if [ -z "${devices}" ]; then
+    printf '1'
+    return
+  fi
+  IFS=',' read -r -a cuda_device_array <<< "${devices}"
+  count=0
+  for cuda_device_item in "${cuda_device_array[@]}"; do
+    cuda_device_item="$(trim_spaces "${cuda_device_item}")"
+    if [ -n "${cuda_device_item}" ]; then
+      count=$((count + 1))
+    fi
+  done
+  if [ "${count}" -eq 0 ]; then
+    count=1
+  fi
+  printf '%s' "${count}"
+}
+
+num_gpus="${NUM_GPUS:-$(count_visible_cuda_devices "${cuda_visible_devices}")}"
+
+case "${num_gpus}" in
+  ''|*[!0-9]*)
+    echo "NUM_GPUS must be a positive integer, got: ${num_gpus}" >&2
+    exit 1
+    ;;
+esac
+
+case "${batch_size}" in
+  ''|*[!0-9]*)
+    echo "BATCH_SIZE must be a positive integer, got: ${batch_size}" >&2
+    exit 1
+    ;;
+esac
+
+if [ "${num_gpus}" -lt 1 ]; then
+  echo "NUM_GPUS must be >= 1, got: ${num_gpus}" >&2
+  exit 1
+fi
+
+case "${nnodes}" in
+  ''|*[!0-9]*)
+    echo "NNODES must be a positive integer, got: ${nnodes}" >&2
+    exit 1
+    ;;
+esac
+
+case "${node_rank}" in
+  ''|*[!0-9]*)
+    echo "NODE_RANK must be a non-negative integer, got: ${node_rank}" >&2
+    exit 1
+    ;;
+esac
+
+case "${rdzv_timeout}" in
+  ''|*[!0-9]*)
+    echo "RDZV_TIMEOUT must be a positive integer, got: ${rdzv_timeout}" >&2
+    exit 1
+    ;;
+esac
+
+if [ "${rdzv_timeout}" -lt 1 ]; then
+  echo "RDZV_TIMEOUT must be >= 1, got: ${rdzv_timeout}" >&2
+  exit 1
+fi
+
+if [ "${nnodes}" -lt 1 ]; then
+  echo "NNODES must be >= 1, got: ${nnodes}" >&2
+  exit 1
+fi
+
+if [ "${node_rank}" -ge "${nnodes}" ]; then
+  echo "NODE_RANK=${node_rank} must be smaller than NNODES=${nnodes}." >&2
+  exit 1
+fi
+
+if [ "${nnodes}" -gt 1 ] && [ -z "${master_addr}" ]; then
+  echo "MASTER_ADDR must be set for multi-node training." >&2
+  exit 1
+fi
+
+if [ "${batch_size}" -lt 1 ]; then
+  echo "BATCH_SIZE must be >= 1, got: ${batch_size}" >&2
+  exit 1
+fi
+
+world_size=$((nnodes * num_gpus))
+if [ "${world_size}" -gt 1 ] && [ $((batch_size % world_size)) -ne 0 ]; then
+  echo "BATCH_SIZE=${batch_size} must be divisible by world size ${world_size} (NNODES=${nnodes} * NUM_GPUS=${num_gpus}) for DDP." >&2
+  exit 1
+fi
+
+if [ "${resume}" = "true" ] && [ "${overwrite}" = "true" ]; then
+  echo "RESUME=true and OVERWRITE=true cannot be used together." >&2
+  exit 1
+fi
+
+if [ "${resume}" = "true" ] && [ -n "${pytorch_weight_path}" ]; then
+  echo "RESUME=true cannot be used with PYTORCH_WEIGHT_PATH. Resume uses the existing checkpoint." >&2
+  exit 1
+fi
+
+if [[ -z "${DATA_DIR:-}${DATA_DIRS:-}${LEROBOT_DATA_DIR:-}" ]]; then
+  echo "Set DATA_DIR=/path/to/raw_episodes or DATA_DIRS=/path/one,/path/two" >&2
+  exit 2
+fi
+
+DATA_ARGS=()
+if [ -n "${DATA_DIRS:-}" ]; then
+  IFS=',' read -r -a data_dirs_array <<< "${DATA_DIRS}"
+  DATA_ARGS+=(--data_dirs)
+  for data_dir_item in "${data_dirs_array[@]}"; do
+    data_dir_item="$(trim_spaces "${data_dir_item}")"
+    if [ -n "${data_dir_item}" ]; then
+      DATA_ARGS+=("${data_dir_item}")
+    fi
+  done
+else
+  if [ -n "${DATA_DIR:-${LEROBOT_DATA_DIR:-}}" ]; then
+    DATA_ARGS+=(--data_dir="$(trim_spaces "${DATA_DIR:-${LEROBOT_DATA_DIR}}")")
+  elif [ "${#LEROBOT_DATA_DIRS[@]}" -eq 1 ]; then
+    DATA_ARGS+=(--data_dir="${LEROBOT_DATA_DIRS[0]}")
+  else
+    DATA_ARGS+=(--data_dirs "${LEROBOT_DATA_DIRS[@]}")
+  fi
+fi
+
+checkpoint_dir="${checkpoint_base_dir}/ftp1/${exp_name}"
+# Only rank 0 owns the fresh-run directory guard. A worker may reach this check
+# after rank 0 has already created the shared checkpoint directory.
+if [ "${node_rank}" -eq 0 ] && [ -d "${checkpoint_dir}" ] && [ "${resume}" != "true" ] && [ "${overwrite}" != "true" ]; then
+  echo "Checkpoint directory already exists: ${checkpoint_dir}" >&2
+  echo "Set RESUME=true to continue it, OVERWRITE=true to replace it, or EXP_NAME=<new_name> for a new run." >&2
+  exit 1
+fi
+
+TRAIN_ARGS=(
+  ftp1
+  --exp_name=${exp_name}
+  --repo_id=${repo_id}
+  --checkpoint_base_dir=${checkpoint_base_dir}
+  --assets_base_dir=${assets_base_dir}
+  "${DATA_ARGS[@]}"
+  --image_size=224
+  --tactile_history_frames=6
+  --tactile_modality=defm_change
+  --rtc_max_delay=${RTC_MAX_DELAY:-3}
+  --tactile_sensor_name=daimon
+  --max-episode-cache-size=${max_episode_cache_size}
+  --daimon-video-backend=${daimon_video_backend}
+  --lerobot-video-tolerance-s=${lerobot_video_tolerance_s}
+  --batch_size=${batch_size}
+  --model.action_horizon=30
+  --single_arm_action_rep_dim=48
+  --reserved_action_dim=15
+  --action_down_sample_steps=1
+  --num_train_steps=${num_train_steps}
+  --log_interval=${log_interval}
+  --val_interval=${val_interval}
+  --val_ratio=${VAL_RATIO:-0.01}
+  --save_interval=${save_interval}
+  --keep_period=${keep_period}
+  --num_workers=${num_workers}
+  --val_num_workers=${val_num_workers}
+  --use_val_dataset
+  --create_train_val_split
+  --norm_type=zscore
+  --norm_image_tactile_mode=image_norm
+  --pytorch_training_precision=bfloat16
+  --model.state_input_mode=adarms
+  --model.tactile_expert_variant=gemma_small
+  --model.use_tactile_input
+  --model.tactile_temporal_fusion
+  --model.tactile_history_frames=6
+  --model.tactile_rtc
+  --model.tactile_rtc_late_fusion
+  --model.tactile_rtc_split_time=0.4
+  --model.tactile_rtc_prefix_steps=${RTC_MAX_DELAY:-3}
+  --model.attn_implementation=${ATTN_IMPLEMENTATION:-sdpa}
+  --model.tactile_tokenizer_config.no_load_t3_pretrained_checkpoint
+  --model.tactile_tokenizer_config.no_frozen_shared_chunk
+  --proprioception_pose_rep=relative
+  --action_pose_rep=relative
+  --proprioception_joint_rep=abs
+  --action_joint_rep=relative
+  --lr_schedule.warmup_steps=500
+  --lr_schedule.peak_lr=5e-5
+  --lr_schedule.decay_steps=${num_train_steps}
+  --lr_schedule.decay_lr=5e-6
+  --optimizer.b1=0.9
+  --optimizer.b2=0.95
+  --optimizer.eps=1e-8
+  --optimizer.weight_decay=1e-10
+  --optimizer.clip_gradient_norm=1.0
+  --lr_decay_till_end
+  --ema_decay=0.99
+)
+
+if [ "${RTC_HOLD_GRIPPER_PREFIX:-true}" = "true" ]; then
+  TRAIN_ARGS+=(--rtc_hold_gripper_prefix)
+fi
+
+if [ "${use_wandb}" = "true" ]; then
+  TRAIN_ARGS+=(--wandb_enabled)
+else
+  TRAIN_ARGS+=(--no-wandb_enabled)
+fi
+
+if [ "${use_torch_compile}" = "true" ]; then
+  TRAIN_ARGS+=(--use_torch_compile)
+else
+  TRAIN_ARGS+=(--no-use_torch_compile)
+fi
+
+if [ "${gradient_checkpointing_enable}" = "true" ]; then
+  TRAIN_ARGS+=(--gradient_checkpointing_enable)
+else
+  TRAIN_ARGS+=(--no-gradient_checkpointing_enable)
+fi
+
+if [ "${use_episode_batch_sampler}" = "true" ]; then
+  TRAIN_ARGS+=(--use-episode-batch-sampler)
+else
+  TRAIN_ARGS+=(--no-use-episode-batch-sampler)
+fi
+
+if [ "${resume}" = "true" ]; then
+  TRAIN_ARGS+=(--resume)
+else
+  TRAIN_ARGS+=(--no-resume)
+fi
+
+if [ "${overwrite}" = "true" ]; then
+  TRAIN_ARGS+=(--overwrite)
+else
+  TRAIN_ARGS+=(--no-overwrite)
+fi
+
+if [ "${freeze_vlm}" = "true" ]; then
+  TRAIN_ARGS+=(--freeze_vlm_branch)
+else
+  TRAIN_ARGS+=(--no-freeze_vlm_branch)
+fi
+
+if [ "${allow_daimon_layout_migration}" = "true" ]; then
+  TRAIN_ARGS+=(--allow_daimon_layout_migration)
+else
+  TRAIN_ARGS+=(--no-allow_daimon_layout_migration)
+fi
+
+if [ -n "${pytorch_weight_path}" ]; then
+  TRAIN_ARGS+=(--pytorch_weight_path=${pytorch_weight_path})
+fi
+
+if [ -n "${lerobot_video_backend}" ]; then
+  TRAIN_ARGS+=(--lerobot_video_backend=${lerobot_video_backend})
+fi
+
+RUN_CMD=()
+if [ "${world_size}" -gt 1 ] && [ "${nnodes}" -eq 1 ]; then
+  RUN_CMD=(
+    "${python_bin}" -m torch.distributed.run
+    --standalone \
+    --nnodes=1 \
+    --nproc_per_node="${num_gpus}" \
+    scripts/train_vla.py "${TRAIN_ARGS[@]}"
+  )
+elif [ "${world_size}" -gt 1 ]; then
+  RUN_CMD=(
+    "${python_bin}" -m torch.distributed.run
+    --nnodes="${nnodes}" \
+    --nproc_per_node="${num_gpus}" \
+    --node_rank="${node_rank}" \
+    --master_addr="${master_addr}" \
+    --master_port="${master_port}" \
+    --rdzv-conf="timeout=${rdzv_timeout}" \
+    scripts/train_vla.py "${TRAIN_ARGS[@]}"
+  )
+else
+  RUN_CMD=("${python_bin}" scripts/train_vla.py "${TRAIN_ARGS[@]}")
+fi
+
+if [ "${DRY_RUN:-false}" = "true" ]; then
+  printf 'Dry-run command:'
+  printf ' %q' "${RUN_CMD[@]}"
+  printf '\n'
+  exit 0
+fi
+
+if [ "${enable_file_log}" = "true" ]; then
+  log_dir="${LOG_DIR:-${checkpoint_base_dir}/ftp1/_logs/${exp_name}}"
+  mkdir -p "${log_dir}"
+  log_timestamp="$(date +%Y%m%d_%H%M%S)"
+  if [ "${nnodes}" -gt 1 ]; then
+    default_log_file="${log_dir}/train_${log_timestamp}_node${node_rank}.log"
+  else
+    default_log_file="${log_dir}/train_${log_timestamp}.log"
+  fi
+  log_file="${LOG_FILE:-${default_log_file}}"
+  echo "Writing training log to: ${log_file}"
+  echo "Command: ${RUN_CMD[*]}" | tee "${log_file}"
+  "${RUN_CMD[@]}" 2>&1 | tee -a "${log_file}"
+else
+  "${RUN_CMD[@]}"
+fi

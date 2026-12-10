@@ -1,4 +1,5 @@
 import json
+
 import numpy as np
 
 
@@ -13,44 +14,44 @@ def _is_scalar(value):
 def _format_json_value(value, indent, level):
     if isinstance(value, dict):
         if not value:
-            return '{}'
-        lines = ['{']
+            return "{}"
+        lines = ["{"]
         items = list(value.items())
         for idx, (key, item) in enumerate(items):
-            comma = ',' if idx < len(items) - 1 else ''
+            comma = "," if idx < len(items) - 1 else ""
             lines.append(
-                ' ' * indent * (level + 1)
+                " " * indent * (level + 1)
                 + json.dumps(key, ensure_ascii=False)
-                + ': '
+                + ": "
                 + _format_json_value(item, indent, level + 1)
                 + comma
             )
-        lines.append(' ' * indent * level + '}')
-        return '\n'.join(lines)
+        lines.append(" " * indent * level + "}")
+        return "\n".join(lines)
     if isinstance(value, list):
         if not value:
-            return '[]'
+            return "[]"
         if all(_is_scalar(item) for item in value):
-            inner = ', '.join(_json_scalar_repr(item) for item in value)
-            return f'[{inner}]'
-        lines = ['[']
+            inner = ", ".join(_json_scalar_repr(item) for item in value)
+            return f"[{inner}]"
+        lines = ["["]
         for idx, item in enumerate(value):
-            comma = ',' if idx < len(value) - 1 else ''
-            lines.append(' ' * indent * (level + 1) + _format_json_value(item, indent, level + 1) + comma)
-        lines.append(' ' * indent * level + ']')
-        return '\n'.join(lines)
+            comma = "," if idx < len(value) - 1 else ""
+            lines.append(" " * indent * (level + 1) + _format_json_value(item, indent, level + 1) + comma)
+        lines.append(" " * indent * level + "]")
+        return "\n".join(lines)
     return _json_scalar_repr(value)
 
 
 def dump_json_with_inline_lists(data, file_path, indent=4):
     formatted = _format_json_value(data, indent, 0)
-    with open(file_path, 'w') as f:
-        f.write(formatted + '\n')
+    with open(file_path, "w") as f:
+        f.write(formatted + "\n")
 
 
 def _serialize_params_value(value):
     """Serialize normalization params to JSON-compatible format.
-    
+
     All arrays are assumed to be float64, so we directly convert to list
     without storing dtype metadata.
     """
@@ -67,7 +68,7 @@ def _serialize_params_value(value):
 
 def _is_numeric_list(value):
     """Check if value is a list that can be converted to np.ndarray.
-    
+
     Returns True if value is a list containing only numbers (scalars),
     or a nested list where all elements are numeric lists.
     """
@@ -87,7 +88,7 @@ def _is_numeric_list(value):
 
 def _deserialize_params_value(value):
     """Deserialize normalization params from JSON-compatible format.
-    
+
     All arrays are assumed to be float64. Lists of numbers (including nested)
     are converted to np.ndarray, while other structures are preserved.
     """

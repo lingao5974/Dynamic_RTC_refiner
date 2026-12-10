@@ -261,15 +261,14 @@ from typing import Any
 import numpy as np
 import torch
 
-
 # Add project root to path for imports
 _project_root = pathlib.Path(__file__).parent.parent.parent.parent
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))
 
-from src.openpi.models.model import Observation
-from src.openpi.models.tokenizer import PaligemmaTokenizer
-from src.openpi.normalization import apply_norm_stats
+from openpi.models.model import Observation
+from openpi.models.tokenizer import PaligemmaTokenizer
+from openpi.normalization import apply_norm_stats
 
 logger = logging.getLogger(__name__)
 
@@ -279,42 +278,45 @@ def norm_stats_from_jsonable(data: dict) -> dict:
 
     This function parses the norm_stats JSON format and converts arrays to numpy.
     """
-    if not data or not data.get('params'):
+    if not data or not data.get("params"):
         return None
 
     result = {
-        'norm_time_dim': data.get('norm_time_dim', False),
-        'norm_type': data.get('norm_type', 'quantile'),
-        'params': {},
-        'norm_dim': data.get('norm_dim', {}),
-        'data_dim': data.get('data_dim', {}),
+        "norm_time_dim": data.get("norm_time_dim", False),
+        "norm_type": data.get("norm_type", "quantile"),
+        "params": {},
+        "norm_dim": data.get("norm_dim", {}),
+        "data_dim": data.get("data_dim", {}),
     }
 
     # Convert params to proper format
-    for key, value in data.get('params', {}).items():
+    for key, value in data.get("params", {}).items():
         if isinstance(value, dict):
             # Check if it's a tactile dict (nested) or a quantile params dict
-            if 'q01' in value or 'q99' in value or 'mean' in value or 'std' in value or 'median' in value or 'mad' in value:
+            if (
+                "q01" in value
+                or "q99" in value
+                or "mean" in value
+                or "std" in value
+                or "median" in value
+                or "mad" in value
+            ):
                 # This is a quantile/z-score params dict
-                result['params'][key] = {
-                    k: np.array(v) if isinstance(v, list) else v
-                    for k, v in value.items()
-                }
+                result["params"][key] = {k: np.array(v) if isinstance(v, list) else v for k, v in value.items()}
             else:
                 # This is a nested dict (e.g., tactile sensors)
-                result['params'][key] = {}
+                result["params"][key] = {}
                 for sub_key, sub_value in value.items():
                     if isinstance(sub_value, dict):
-                        result['params'][key][sub_key] = {
-                            k: np.array(v) if isinstance(v, list) else v
-                            for k, v in sub_value.items()
+                        result["params"][key][sub_key] = {
+                            k: np.array(v) if isinstance(v, list) else v for k, v in sub_value.items()
                         }
                     else:
                         # Special values like 'image_norm', 'ignore'
-                        result['params'][key][sub_key] = sub_value
+                        result["params"][key][sub_key] = sub_value
         elif isinstance(value, str):
             # Special values like 'image_norm', 'ignore'
-            result['params'][key] = value
+            result["params"][key] = value
 
     return result
 
@@ -354,9 +356,7 @@ class FTP1InferenceWrapper:
             skip_normalization: If True, skip input/output normalization (default: False).
         """
         if isinstance(num_inference_steps, bool) or not isinstance(num_inference_steps, int) or num_inference_steps < 1:
-            raise ValueError(
-                f"num_inference_steps must be a positive integer, got {num_inference_steps!r}"
-            )
+            raise ValueError(f"num_inference_steps must be a positive integer, got {num_inference_steps!r}")
         self.checkpoint_dir = pathlib.Path(checkpoint_dir)
         self.domain_name = domain_name
         self.tactile_input_config_file = tactile_input_config_file
@@ -421,7 +421,7 @@ class FTP1InferenceWrapper:
             logger.warning(f"Tactile input config file not found: {tactile_config_path}")
             return
 
-        with open(tactile_config_path, "r") as f:
+        with open(tactile_config_path) as f:
             tactile_config = json.load(f)
 
         domain_config = tactile_config.get(self.domain_name)
@@ -558,7 +558,11 @@ class FTP1InferenceWrapper:
         # Shared stats live in normalization/ (root).
         self.shared_norm_stats = None
         shared_candidates: list[pathlib.Path] = []
-        if isinstance(independent_norm_mode, str) and isinstance(norm_type, str) and norm_type in {"quantile", "zscore"}:
+        if (
+            isinstance(independent_norm_mode, str)
+            and isinstance(norm_type, str)
+            and norm_type in {"quantile", "zscore"}
+        ):
             t_int = int(bool(norm_time_dim))
             shared_candidates.append(norm_dir / f"share_norm_stats_{independent_norm_mode}_t{t_int}_{norm_type}.json")
         # Fallback: glob for the supported naming scheme: *_quantile.json / *_zscore.json
@@ -609,11 +613,21 @@ class FTP1InferenceWrapper:
                 )
 
         domain_candidates: list[pathlib.Path] = []
-        if isinstance(independent_norm_mode, str) and isinstance(norm_type, str) and norm_type in {"quantile", "zscore"}:
+        if (
+            isinstance(independent_norm_mode, str)
+            and isinstance(norm_type, str)
+            and norm_type in {"quantile", "zscore"}
+        ):
             t_int = int(bool(norm_time_dim))
-            domain_candidates.append(domain_dir / f"independent_norm_stats_{independent_norm_mode}_t{t_int}_{norm_type}.json")
-        domain_candidates.extend(sorted(domain_dir.glob("independent_norm_stats_*_t*_quantile.json"), key=_rank_candidate))
-        domain_candidates.extend(sorted(domain_dir.glob("independent_norm_stats_*_t*_zscore.json"), key=_rank_candidate))
+            domain_candidates.append(
+                domain_dir / f"independent_norm_stats_{independent_norm_mode}_t{t_int}_{norm_type}.json"
+            )
+        domain_candidates.extend(
+            sorted(domain_dir.glob("independent_norm_stats_*_t*_quantile.json"), key=_rank_candidate)
+        )
+        domain_candidates.extend(
+            sorted(domain_dir.glob("independent_norm_stats_*_t*_zscore.json"), key=_rank_candidate)
+        )
         seen = set()
         domain_candidates = [p for p in domain_candidates if not (p in seen or seen.add(p))]
 
@@ -808,23 +822,17 @@ class FTP1InferenceWrapper:
         Returns:
             Action array in raw scale.
         """
-        data = {'actions': action.copy()}
+        data = {"actions": action.copy()}
 
         # Apply shared denormalization first (reverse of normalization order)
         if self.shared_norm_stats is not None:
-            data = apply_norm_stats(
-                data, self.shared_norm_stats,
-                unnormalize=True, use_keys=['actions']
-            )
+            data = apply_norm_stats(data, self.shared_norm_stats, unnormalize=True, use_keys=["actions"])
 
         # Apply domain-independent denormalization second
         if self.domain_norm_stats is not None:
-            data = apply_norm_stats(
-                data, self.domain_norm_stats,
-                unnormalize=True, use_keys=['actions']
-            )
+            data = apply_norm_stats(data, self.domain_norm_stats, unnormalize=True, use_keys=["actions"])
 
-        return data['actions']
+        return data["actions"]
 
     def _tokenize_prompt(self, prompt: str) -> tuple[np.ndarray, np.ndarray]:
         """Tokenize the language prompt.
@@ -869,7 +877,6 @@ class FTP1InferenceWrapper:
             tactiles = None
             tactile_function_areas = None
             tactile_sensors = None
-
 
         if self.skip_normalization:
             # Skip normalization - use inputs directly
@@ -947,7 +954,9 @@ class FTP1InferenceWrapper:
                 areas_arr = np.array(areas)
                 if areas_arr.ndim == 1:
                     areas_arr = areas_arr[np.newaxis, ...]  # Add batch dim
-                tactile_function_areas_tensor[key] = torch.from_numpy(areas_arr).to(dtype=torch.long, device=self.device)
+                tactile_function_areas_tensor[key] = torch.from_numpy(areas_arr).to(
+                    dtype=torch.long, device=self.device
+                )
 
         if tactile_sensors is not None:
             # Tactile sensors need to be a list of lists for batch processing
@@ -956,19 +965,15 @@ class FTP1InferenceWrapper:
         action_masks_tensor = None
         if action_mask is not None:
             if action_mask.ndim == 1:
-                action_mask = action_mask[None,None,:]
+                action_mask = action_mask[None, None, :]
                 action_mask = np.repeat(action_mask, batch_size, axis=0)
                 action_mask = np.repeat(action_mask, self.model.config.action_horizon, axis=1)
             action_mask_arr = np.asarray(action_mask, dtype=np.float32)
             if action_mask_arr.ndim != 3:
-                raise ValueError(
-                    f"action_mask must have shape (B, T, D), got {action_mask_arr.shape}"
-                )
+                raise ValueError(f"action_mask must have shape (B, T, D), got {action_mask_arr.shape}")
             expected_shape = (batch_size, self.model.config.action_horizon, self.model.action_dim)
             if tuple(action_mask_arr.shape) != expected_shape:
-                raise ValueError(
-                    f"action_mask shape mismatch: got {action_mask_arr.shape}, expected {expected_shape}"
-                )
+                raise ValueError(f"action_mask shape mismatch: got {action_mask_arr.shape}, expected {expected_shape}")
             action_masks_tensor = torch.from_numpy(action_mask_arr).to(dtype=torch.float32, device=self.device)
 
         # Create Observation object
@@ -1062,7 +1067,10 @@ class FTP1InferenceWrapper:
             if expected is None or tuple(shape) != tuple(expected) or shape[0] != 6:
                 raise ValueError(f"tactile[{key!r}] must have the configured six-frame shape {expected}, got {shape}")
         tactile_function_areas, tactile_sensors = self._resolve_tactile_rtc_metadata(
-            tactiles, flow_cache=flow_cache, function_areas=tactile_function_areas, sensors=tactile_sensors,
+            tactiles,
+            flow_cache=flow_cache,
+            function_areas=tactile_function_areas,
+            sensors=tactile_sensors,
         )
         if flow_cache is None:
             if images is None or state is None or prompt is None:
@@ -1201,6 +1209,7 @@ class FTP1InferenceWrapper:
             >>> print(action.shape)  # (action_horizon, action_dim), e.g., (30, 120)
         """
         import time as time_module
+
         timings = {}
 
         # Build observation (includes normalization)
@@ -1214,7 +1223,7 @@ class FTP1InferenceWrapper:
             tactile_sensors=tactile_sensors,
             action_mask=action_mask,
         )
-        timings['build_observation'] = time_module.perf_counter() - t0
+        timings["build_observation"] = time_module.perf_counter() - t0
         # Run model inference
         t0 = time_module.perf_counter()
         model_output = self.model.sample_actions(
@@ -1229,30 +1238,30 @@ class FTP1InferenceWrapper:
         else:
             action = model_output
             returned_vlm_cache = None
-        timings['sample_actions'] = time_module.perf_counter() - t0
+        timings["sample_actions"] = time_module.perf_counter() - t0
 
         # Convert to numpy and remove batch dimension
         t0 = time_module.perf_counter()
         action_np = action.cpu().numpy()
         if action_np.ndim == 3:
             action_np = action_np[0]  # Remove batch dim: (1, T, D) -> (T, D)
-        timings['to_numpy'] = time_module.perf_counter() - t0
+        timings["to_numpy"] = time_module.perf_counter() - t0
 
         # Denormalize action (skip if skip_normalization is True)
         t0 = time_module.perf_counter()
         if self.skip_normalization:
             action_denorm = action_np
-            timings['denormalize'] = 0.0
+            timings["denormalize"] = 0.0
         else:
             action_denorm = self.denormalize_action(action_np)
-            timings['denormalize'] = time_module.perf_counter() - t0
+            timings["denormalize"] = time_module.perf_counter() - t0
 
         # Log timing breakdown (print each on its own line, not overwritten by progress bar)
         print(
-            f"[FTP1Wrapper] build_obs={timings['build_observation']*1000:.1f}ms, "
-            f"sample_actions={timings['sample_actions']*1000:.1f}ms, "
-            f"to_numpy={timings['to_numpy']*1000:.1f}ms, "
-            f"denorm={timings['denormalize']*1000:.1f}ms (skip={self.skip_normalization})",
+            f"[FTP1Wrapper] build_obs={timings['build_observation'] * 1000:.1f}ms, "
+            f"sample_actions={timings['sample_actions'] * 1000:.1f}ms, "
+            f"to_numpy={timings['to_numpy'] * 1000:.1f}ms, "
+            f"denorm={timings['denormalize'] * 1000:.1f}ms (skip={self.skip_normalization})",
             flush=True,
         )
 

@@ -75,8 +75,7 @@ def get_daimon_ftp1_layout_indices(
     hand_dim = hand_end - hand_start
     if hand_dim < 1:
         raise ValueError(
-            "single_arm_action_rep_dim must leave room for the gripper field: "
-            f"got {single_arm_action_rep_dim}"
+            f"single_arm_action_rep_dim must leave room for the gripper field: got {single_arm_action_rep_dim}"
         )
 
     # Preserve the original Daimon gripper position (slot 28) for the full 48D

@@ -42,3 +42,9 @@ events.out.tfevents.*
 *.swo
 *~
 .DS_Store
+
+# Generated normalization/cache files
+/assets_test_chip_v17/
+/assets/ftp1/
+/.cache/
+/.path-layout.json

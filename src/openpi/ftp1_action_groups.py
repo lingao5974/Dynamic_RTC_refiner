@@ -16,8 +16,7 @@ def zero_invalid_action_dims(values: torch.Tensor, action_masks: torch.Tensor | 
         return values
     if action_masks.shape != values.shape:
         raise ValueError(
-            "values and action_masks must have the same shape, "
-            f"got {values.shape} vs {action_masks.shape}"
+            f"values and action_masks must have the same shape, got {values.shape} vs {action_masks.shape}"
         )
     valid = (action_masks > 0).to(device=values.device, dtype=values.dtype)
     return values * valid
@@ -140,7 +139,9 @@ def build_action_group_frequency_weights(
     clip_max: float,
     normalize_mean: bool = True,
 ) -> dict[str, float]:
-    positive_group_names = [group_name for group_name in group_names if float(group_frequency.get(group_name, 0.0)) > 0.0]
+    positive_group_names = [
+        group_name for group_name in group_names if float(group_frequency.get(group_name, 0.0)) > 0.0
+    ]
     if positive_group_names:
         positive_group_frequencies = np.asarray(
             [float(group_frequency[group_name]) for group_name in positive_group_names],

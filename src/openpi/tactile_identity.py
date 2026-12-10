@@ -41,8 +41,8 @@ def get_tactile_encoder_shape_from_config_shape(config_shape: Sequence[int]) -> 
 
 
 def get_tactile_encoder_shape_from_data_shape(
-    data_shape: Sequence[int],                           # (T, N, *tac_shape) or (B, T, N, *tac_shape)
-    tactile_function_areas: Any | None = None,           # (N,) or (B, N)
+    data_shape: Sequence[int],  # (T, N, *tac_shape) or (B, T, N, *tac_shape)
+    tactile_function_areas: Any | None = None,  # (N,) or (B, N)
 ) -> tuple[int, ...]:
     """Return the per-area tactile shape from runtime data shape.
 
@@ -59,10 +59,10 @@ def get_tactile_encoder_shape_from_data_shape(
         return shape[2:]
 
     if isinstance(tactile_function_areas, torch.Tensor):
-        func_area_ndim = tactile_function_areas.dim()   # (B, N) -> 2
+        func_area_ndim = tactile_function_areas.dim()  # (B, N) -> 2
     else:
         func_area_ndim = np.asarray(tactile_function_areas).ndim
-    leading_dims = 1 + int(func_area_ndim)   # (B, T, N, *tac_shape) -> 3
+    leading_dims = 1 + int(func_area_ndim)  # (B, T, N, *tac_shape) -> 3
     if len(shape) <= leading_dims:
         raise ValueError(
             f"Cannot infer tactile encoder shape from data shape {shape} with tactile_function_areas ndim={func_area_ndim}"
@@ -98,9 +98,9 @@ def build_tactile_sensor_type_shape_key_from_config(
 def build_tactile_sensor_type_shape_key_from_data(
     sensor: Any,
     encoder_type: Any,
-    tactile_data: Any,                           # (T, N, *tac_shape) or (B, T, N, *tac_shape)
+    tactile_data: Any,  # (T, N, *tac_shape) or (B, T, N, *tac_shape)
     *,
-    tactile_function_areas: Any | None = None,   # (N,) or (B, N)
+    tactile_function_areas: Any | None = None,  # (N,) or (B, N)
 ) -> str:
     if isinstance(tactile_data, torch.Tensor):
         data_shape = tuple(int(x) for x in tactile_data.shape)

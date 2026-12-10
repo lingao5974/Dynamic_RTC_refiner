@@ -2,9 +2,9 @@ import json
 import pathlib
 
 import numpy as np
-import numpydantic
+from numpydantic import NDArray
+from numpydantic import Shape
 import pydantic
-from numpydantic import Shape, NDArray
 
 
 @pydantic.dataclasses.dataclass
@@ -86,24 +86,24 @@ class RunningStats:
 
         variance = self._mean_of_squares - self._mean**2
         stddev = np.sqrt(np.maximum(0, variance))
-        
+
         if quantiles is None:
             quantiles = [0.01, 0.99]
         computed_quantiles = self._compute_quantiles(quantiles)
-        
+
         # Map quantiles to q01 and q99 for backward compatibility
         q01 = computed_quantiles[0] if len(computed_quantiles) > 0 else None
         q99 = computed_quantiles[-1] if len(computed_quantiles) > 0 else None
-        
+
         return NormStats(mean=self._mean, std=stddev, q01=q01, q99=q99)
-    
+
     def get_quantiles(self, quantiles):
         """
         Get specific quantiles without creating a full NormStats object.
-        
+
         Args:
             quantiles: List of quantile values (e.g., [0.01, 0.99])
-        
+
         Returns:
             List of numpy arrays, one for each requested quantile
         """

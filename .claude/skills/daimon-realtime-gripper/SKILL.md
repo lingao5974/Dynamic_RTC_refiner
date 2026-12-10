@@ -1,79 +1,60 @@
 ---
 name: daimon-realtime-gripper
-description: Maintain Daimon's standalone 90 Hz realtime gripper refiner, including action_index conditioning, independent tactile pi-MEM, focused sampling, loss, checkpoints, and serving.
+description: Maintain the native 90 Hz VLM tactile gripper model and the separate 30 Hz RTC execution residual contract.
 ---
 
-# Daimon Realtime Gripper
+# 独立夹爪模型与 RTC 执行
 
-Preserve the two-stage contract: frozen VTLA produces one complete 30-step nominal chunk, then the standalone realtime planner predicts normalized gripper-position corrections on a fixed 90-step timeline. VTLA keeps its full configured flow-matching denoising loop; continuation requests reuse the cached nominal plan and VLM K/V and do not rerun VTLA. A continuation request therefore contains only the current state, the newest tactile history, `action_index`, and the active `plan_id`; RGB, prompt, and action mask are chunk-start inputs only.
+安装、训练和服务命令见根目录 [README](../../../README.md)。夹爪代码已包含在当前仓库中，不调用相邻 FS 仓库。
 
-`action_index` is a 30 Hz categorical position in `[0, 30)`. Each value covers three 90 Hz output substeps. Encode its 30-way one-hot value with three independent FC layers (`state_index_fc`, `action_index_fc`, and `tactile_index_fc`) and add them only to their matching feature branches. Do not replace these with one shared projection or reinterpret the input as a 90-way index.
+## 原生 90 Hz 模型
 
-The realtime tactile encoder is owned and trained by `FTP1RealtimePlanner`; it must not call the frozen VTLA tactile encoder. Pack function areas 0 and 1 as left/right views, retain only the latest three normalized 90 Hz images, encode spatial patches, apply causal temporal attention between corresponding patches after every second spatial block, and expose only current-frame CLS tokens. Zero-initialize temporal-attention output projections so the new encoder begins as a per-frame spatial encoder while still learning temporal residuals. VTLA training/data still carries nine tactile frames; only the realtime encoder crops that normalized history to the latest three.
+训练入口：`scripts/train_gripper.sh` → `scripts/train_gripper.py`。离线评估：`scripts/eval_gripper.py`。模型：`src/openpi/models_pytorch/tactile_gripper_delta.py`。
 
-Use `MSE + small_error_l1_weight * L1` for the gripper correction. The L1 term is intentional: at small residuals its gradient does not collapse with the error magnitude. Keep the fixed 90-step coordinates, but supervise only the pending suffix beginning at `action_index * 3`; already-executed positions and episode-end padding have weight `0`, while pending real positions have weight `1`. Divide by the number of valid suffix elements, including in DDP. Log normalized MAE using the same suffix mask. Configure the L1 coefficient with `SMALL_ERROR_L1_WEIGHT` in `train_daimon_realtime_gripper.sh`.
+- 与原 FS 实现保持相同架构、标签、采样和训练方法。冻结当前 chunk 起点 RGB+文本的 VLM 最后层有效 token 均值；投影为 768 维。左右当前触觉共享 ViT 编码器，各输出 768 维，保留左右次序。三路拼接经过 `2304 → 256 → 64 → 1`。
+- 数据入口 `dataset_vlm_tactile_gripper.py` 读取 LeRobot v3 的 Parquet、episode 元数据与原始 90 Hz 子帧视频。只取快接触且正在闭合，以及左右同时接触的相邻子帧。每个训练 batch 两种阶段各半，按 episode 留出验证集；DDP 在每个 rank 保持阶段平衡。
+- 标签为 `1000 * (action.gripper[n+1] - action.gripper[n])`，推理除以 1000，返回 CSV 原始位置单位下的**完整单步位移**。训练输入仅使用 n 帧已获得的信息。双侧接触仍使用真实相邻变化，不强行标零。
+- `FrozenVLMExtractor` 只加载 VLM 权重，不构造动作/触觉专家。图文上下文按 chunk 缓存；缺失缓存才重新提取。`make_paligemma_config` 由完整 VLA 与提取器共用。
+- 每个新 chunk 调用 `set_vlm_features()`，每个原生控制步读取最新左右触觉，`predict_images()` 输出位移后加到最新实测位置。加载 `best.pt` 必须读取 checkpoint 自身的尺度、采样率和输入契约。
+- `OPENPI_PATH_LAYOUT` 可选，用于迁移旧数据和缓存位置；新训练无须设置。默认缓存为仓库 `.cache/gripper`。
 
-Realtime training uses two-stage focused sampling over a per-episode score matrix `(T, 30)`. For base frame `i` and restart index `k`:
+## 30 Hz 额外残差接口
 
-- `k=0` uses `state_window[i, current_subframe]` as the observed gripper state. The supported realtime launcher uses `current_subframe=0`, the first of the three 90 Hz subframes.
-- `k>0` uses `state_window[i+k-1, -1]`, the last state subframe of the coarse action just completed.
-- The motion signal always comes from `action_window[i+k]`, the coarse action about to be predicted. It is the maximum absolute adjacent 90 Hz gripper-target change in that window; the first subframe is compared with the previous window's last subframe.
-- A matrix cell is invalid when `i+k` crosses the episode end. Invalid cells have score zero and are never sampled.
-- A valid cell has score `1 + grasp_weight * is_closed + gripper_change_weight * is_changing`.
+这是另一种监督和 checkpoint 契约，不能将上述 `best.pt` 当作额外残差加载。
 
-Closed-state and positive-motion thresholds come from dataset quantiles rather than hard-coded actuator values. Daimon currently treats lower gripper position as more closed; use `GRIPPER_CLOSED_DIRECTION=high` only for datasets with the opposite convention. The base-frame sampler uses the maximum valid score in each row. After a base frame is selected, `__getitem__` samples `action_index` in that row proportionally to its valid cell scores. This sampling bias changes which examples are seen; it does not change the binary pending-suffix loss mask. Keep the distributed weighted sampler deterministic by seed and epoch and give each rank a disjoint slice of the shared multinomial draw.
+模型为 `daimon_gripper_repair.py` 的 `GripperRepair`，训练入口 `scripts/train_daimon_gripper_repair.py`，执行入口 `scripts/execute_daimon_tactile_rtc.py`。输入当前 chunk 池化 VLM 特征和最新左右触觉；输出本步相对基础计划**额外新增**的毫米增量。
 
-The returned dataset fields have distinct meanings:
+需要配对日志 NPZ：`vlm`、`tactile_rgb`、`step`、`left_ns`、`right_ns`、`vlm_ns`、`dispatch_ns`、`expert_step_mm`、`base_step_mm`。标签为专家期望单步增量减基础计划单步增量，时间戳不得晚于下发。仅含演示轨迹及同帧 action/state 的 LeRobot 数据不能构造此配对标签，不得伪造。
 
-- `planner_target_mask`: the real pending 90 Hz suffix; executed prefix and episode-end padding are false.
-- `planner_execution_mask`: the real temporal suffix beginning at `action_index * 3`; it is the temporal support of the training target, while `planner_target_mask` additionally carries per-action-dimension validity.
-- `planner_nominal_valid_mask`: the real 30 Hz nominal prefix before episode-end padding.
-- `planner_action_index`: a sampled 30 Hz restart in `[0, 30)`.
+服务 `--gripper-repair` 返回 VLM 上下文。执行器按当前计划的左右 `contact_states[k]` 门控：默认任一侧接触介入，`--repair-contact both` 要求双侧。接触关闭只让本步新增量为零，已经执行的累计修正保留。RTC 后台推理期间仍用旧计划和最新触觉；切换时使用新计划同一步的接触信号。
 
-Architecture v4 checkpoints contain the three index FCs, independent tactile encoder, and small-error L1 configuration. Reject v3 and older realtime checkpoints instead of partially loading them; retrain only the realtime module while reusing the existing VTLA checkpoint. Training and serving must use the same VTLA denoising-step count recorded in `planner_config.json` (default 10).
+### 后缀交接参考系
 
-Keep this standalone master contract separate from the old `vtla_realtime` indexed-VTLA branch. The old branch's `readme.txt`, full-timeline supervision, `0.5/1.0` prefix/suffix loss weights, `timeline_valid_mask`, architecture v5 draft, and second-subframe overrides are not requirements for this module. Do not copy Conda or data-path overrides between branches; preserve the current launcher's overridable defaults unless the user explicitly requests an environment change. When comparing branches, restore the whole suffix contract together: mask executed query keys and nominal memory, zero executed outputs, exclude the prefix from targets, and use the same binary suffix mask for loss, DDP reduction, and MAE.
+令 g0 为 chunk 起点毫米宽度，k 为首个尚未下发的零基索引，a=k-1，d_rtc 为返回计划相对原 chunk 起点的累计变化。RTC 返回较晚时，以实际 k 确定 a，不能使用提交请求时的预计交接索引。
 
-The supported mixed-data VTLA/norm launchers and the realtime launcher explicitly use `current_subframe=0`. The realtime Python entry checks that value against the frozen VTLA `train_config.json`; when the CLI value is omitted, it inherits the checkpoint value instead. Shell launchers use `${PYTHON_BIN:-python}`, so set `PYTHON_BIN=/path/to/python` when a specific environment is required.
+```python
+offset = (g_real[a] - g0) - d_rtc[a]
+d_aligned[k:] = d_rtc[k:] + offset
+touch_since_anchor = 0
+```
 
-Use these files together when changing the contract:
+只在本次交接时对完整未执行后缀平移一次。`d_rtc[a]` 必须取返回计划实际使用的前缀占位值。每次下发前：
 
-- `src/openpi/models_pytorch/ftp1_realtime_gripper_planner.py`
-- `src/openpi/policies/ftp1_realtime_gripper_inference_wrapper.py`
-- `src/openpi/dataset_lerobot_daimon.py`
-- `scripts/train_ftp1_realtime_gripper.py`
-- `scripts/serve_ftp1_daimon_realtime_gripper.py`
-- `scripts_exp_lerobot/daimon/train_daimon_realtime_gripper.sh`
-- `scripts_exp_lerobot/daimon/serve_daimon_realtime_gripper.sh`
+```python
+touch_since_anchor += delta_touch[k]
+target_width = g0 + d_aligned[k] + touch_since_anchor
+```
 
-Run the focused unit tests in `ftp1_realtime_gripper_planner_test.py`, `dataset_lerobot_daimon_test.py`, `ftp1_realtime_gripper_inference_wrapper_test.py`, and `serve_ftp1_daimon_realtime_gripper_test.py`. For a real-data smoke check, verify packed tactile shape `(B, 3, 2, 3, 224, 224)`, index 29 producing exactly three supervised/executable 90 Hz positions, zero executed-prefix output, finite correction/gradient values, and non-uniform `(T, 30)` sampling statistics.
+下次输出零表示保留已产生的触觉效果。下一次 RTC 交接再用新的实测宽度对齐，累计值清零。不得重复加 g0 或 offset。
 
-For breakpoint-level debugging on a 12 GB GPU, use `scripts/debug_ftp1_realtime_gripper_train.py`. It replaces the frozen VLA and dataset with fixed synthetic nominal actions, K/V, state, tactile images, and a small correction target, but calls the real planner forward, nominal upsampling, suffix mask, and MSE+L1 loss. Its defaults use batch 1, AMP, a 128-wide two-layer planner, and a 64-wide two-layer tactile encoder while preserving the production 30/90-step and 224-image contracts. Use a smaller `--image-size` only for CPU smoke tests; do not treat its synthetic convergence as model-quality validation.
+数值验收：g0=20 mm，RTC 锚点为 -1 mm，实测为 14 mm，offset=-5 mm；预测后缀 -2/-3 mm 对齐后为 -7/-8 mm，绝对目标 13/12 mm。新增触觉修正 -0.2/0 mm 时为 12.8/11.8 mm。若首个后缀与锚点参考相同，则目标接上实测的 14 mm。
 
-If VSCode reports `ModuleNotFoundError: No module named 'torch'`, the launch target is using the system Python rather than the project Conda environment. Set the launch configuration's `python` field to the environment's absolute Python executable (locally `/home/iflytek/anaconda3/envs/ftp/bin/python`; on another machine use that machine's actual environment path), then restart the debug session.
+### 现场驱动适配器
 
-## v17 分段 RTC 部署
+`openpi_client.daimon_rtc_execution.execute_chunk` 只由执行线程读写驱动和控制游标。适配器提供：
 
-本分支 v17 使用 30 Hz 控制游标。服务通过 `--gripper-repair` 在 chunk 起点返回一次池化的 VLM 末层特征；
-执行机独立读取本步下发前的左右触觉，预测毫米制单步额外修正。v17 保留原图文 K/V、起点条件和
-原始 `x(0.4)`；异步更新只重跑共享 DiT 的后 4 步。Daimon 的 `gripper` 位于默认动作槽 92，
-反归一化后是相对起点的累计位置变化。`joint_gripper_actions[:,6]` 已经是绝对位置。
+- `start_chunk()`：同一快照的冷启动请求与 g0_mm。
+- `observe(plan_id, k)`：`ControlFrame`，包含最新左右触觉、时间戳、实测宽度和已完成步数 k。
+- `dispatch(plan_id, k, joints, target_mm, base_mm=...)`：返回 `DispatchAck`，含实际下发开度、同一限制器状态下基础开度和下发时间。
 
-执行端按当前下发步读取计划的 `contact_states[k]`（左、右），默认任一侧预测接触即启用修复。
-`--repair-contact both` 可切换为双侧同时接触。接触关闭的步上，新增修正为零；
-RTC 切换后缀时也切换接触状态，以同一步的有效计划决定是否应用修正。
-
-交接时使用执行游标和该步实测宽度，以返回计划的实际参考为锚，一次平移所有未执行帧。
-去噪时间与执行步的区别、接触门控和逐帧毫米算例见 [v17 中文结构图与说明](../../../scripts_exp_lerobot/daimon/V17_ARCHITECTURE_ZH.md)。两份说明共用一张 [可编辑的 SVG 源图](../../../assets/diagrams/ftp1_v17_dit_rtc_fs_vector_zh.svg)。
-其后从零累计新修正，驱动限幅后的回执用于消除未执行的修正量。参考仓库的相邻位置差权重与此处监督目标不同。
-部署命令、现场驱动三个方法、单位标定、配对日志格式及 PNG 见[训练与部署说明](../../../scripts_exp_lerobot/daimon/TRAIN_TACTILE_RTC.md#v17-异步执行与独立夹爪修复)。
-
-`sl_tactile_change/test_chip` 的 LeRobot v3 归档有 2,991 个 episode，共 745,139 行。
-每行包含三个 90 Hz 子帧，状态与动作形状均为 `(3, 15)`。全量比较的 2,235,417 个子帧中，
-`action.gripper` 与同一子帧的 `observation.state.gripper` 全部相等。数据保有两路 30 Hz RGB、
-两路 90 Hz `defm_change` 和接触标签。v17 主模型可使用演示轨迹，现有 RTC 数据入口读取原始 CSV；
-直接使用此归档时需按 LeRobot episode 元数据读取 Parquet 和视频。独立残差头另需与控制步对齐的专家期望增量、
-对应的基础计划及毫米标定；归档中的两条 gripper 列无法提供该配对。
-
-使用当前机器的 `test_chip` 原始 episode 微调 v17 时，先在独立的 `ASSETS_BASE_DIR` 生成与当前数据路径匹配的归一化统计。
-当前独立夹爪训练使用 `scripts_exp_lerobot/daimon/train_v17_gripper_fs.sh` 直接运行相邻 FS 仓库的原生 90 Hz 模型和训练器，默认冻结 v17 第 29999 步 checkpoint，读取 `sl_tactile_change/test_chip`，每个 batch 两种接触阶段各半。其 `best.pt` 预测原生子帧位移，训练缩放为 1000。原 30 Hz RTC 残差头的 `repair.pt` 使用另一种输出语义。两套启动命令见 [test_chip 训练命令](../../../scripts_exp_lerobot/daimon/TRAIN_TACTILE_RTC.md#test_chip-训练命令)。
+驱动沿用已有开度和速度限制。根据实际下发值与受限基础值保留真正可执行的修正量，防止限幅积分累积。机械臂通道不参与夹爪平移。调用者必须完成毫米标定和现场驱动实现；仓库离线验证不代表真机部署完成。

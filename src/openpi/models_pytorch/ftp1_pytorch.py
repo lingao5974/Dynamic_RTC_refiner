@@ -22,8 +22,8 @@ from openpi.models_pytorch.ftp1_blocks import FourierStateEncoder
 from openpi.models_pytorch.ftp1_blocks import FTP1HptTactileEncoder
 from openpi.models_pytorch.ftp1_gemma_pytorch import FTP1PaliGemmaWithExpertModel
 from openpi.models_pytorch.ftp1_model_config import FTP1ModelConfig
-from openpi.models_pytorch.pi0_pytorch import create_sinusoidal_pos_embedding
-from openpi.models_pytorch.pi0_pytorch import sample_beta
+from openpi.models_pytorch.model_utils import create_sinusoidal_pos_embedding
+from openpi.models_pytorch.model_utils import sample_beta
 import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
 
 
@@ -644,7 +644,8 @@ class FTP1Pytorch(nn.Module):
             raise ValueError("Late flow samples require tactile inputs")
         selected = {key: value.index_select(0, indices) for key, value in tactiles.items()}
         selected_areas = (
-            None if function_areas is None
+            None
+            if function_areas is None
             else {key: value.index_select(0, indices) for key, value in function_areas.items()}
         )
         selected_sensors = None
@@ -1018,14 +1019,8 @@ class FTP1Pytorch(nn.Module):
         for step in range(split_step if flow_cache is not None else 0, num_steps):
             if return_flow_cache and step == split_step:
                 x_split = x_t.detach().clone()
-            if (
-                self.config.use_tactile_input
-                and not tactile_prepared
-                and (not late_tactile or step >= split_step)
-            ):
-                tactile_embs, tactile_pad_masks = self.embed_tactile(
-                    tactiles, tactile_function_areas, tactile_sensors
-                )
+            if self.config.use_tactile_input and not tactile_prepared and (not late_tactile or step >= split_step):
+                tactile_embs, tactile_pad_masks = self.embed_tactile(tactiles, tactile_function_areas, tactile_sensors)
                 if tactile_embs is None:
                     raise ValueError("Tactile-enabled flow steps require valid tactile inputs and metadata")
                 tactile_pack = (tactile_embs, tactile_pad_masks)

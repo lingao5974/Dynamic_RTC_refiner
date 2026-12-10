@@ -1,3 +1,3 @@
 interface:
-  display_name: "Daimon Indexed Vtla"
-  short_description: "Maintain indexed Daimon VTLA training and inference"
+  display_name: "FTP1 Tactile RTC"
+  short_description: "Maintain staged VLA training, normalization and cached RTC inference"

@@ -77,10 +77,7 @@ class EpisodeBatchSampler(torch.utils.data.Sampler[list[int]]):
         remainder = len(batches) % self._world_size
         if remainder:
             original = batches[:]
-            batches.extend(
-                original[index % len(original)][:]
-                for index in range(self._world_size - remainder)
-            )
+            batches.extend(original[index % len(original)][:] for index in range(self._world_size - remainder))
         return batches[self._rank :: self._world_size]
 
     def __iter__(self):

@@ -10,6 +10,30 @@ from transformers.models.auto import CONFIG_MAPPING
 from transformers.models.gemma import modeling_gemma
 
 
+def make_paligemma_config(vlm_config, *, use_adarms=False):
+    """Shared VLM configuration for full policy and frozen prefix-only extraction."""
+    vlm_config_hf = CONFIG_MAPPING["paligemma"]()
+    vlm_config_hf._vocab_size = 257152  # noqa: SLF001
+    vlm_config_hf.image_token_index = 257152
+    # text_config is set as GemmaConfig by default
+    vlm_config_hf.text_config.hidden_size = vlm_config.width
+    vlm_config_hf.text_config.intermediate_size = vlm_config.mlp_dim
+    vlm_config_hf.text_config.num_attention_heads = vlm_config.num_heads
+    vlm_config_hf.text_config.head_dim = vlm_config.head_dim
+    vlm_config_hf.text_config.num_hidden_layers = vlm_config.depth
+    vlm_config_hf.text_config.num_key_value_heads = vlm_config.num_kv_heads
+    vlm_config_hf.text_config.hidden_activation = "gelu_pytorch_tanh"
+    vlm_config_hf.text_config.torch_dtype = "float32"
+    vlm_config_hf.text_config.vocab_size = 257152
+    vlm_config_hf.text_config.use_adarms = use_adarms
+    vlm_config_hf.text_config.adarms_cond_dim = vlm_config.width if use_adarms else None
+    vlm_config_hf.vision_config.intermediate_size = 4304
+    vlm_config_hf.vision_config.projection_dim = 2048
+    vlm_config_hf.vision_config.projector_hidden_act = "gelu_fast"
+    vlm_config_hf.vision_config.torch_dtype = "float32"
+    return vlm_config_hf
+
+
 class FTP1PaliGemmaWithExpertModel(nn.Module):
     def __init__(
         self,
@@ -41,25 +65,7 @@ class FTP1PaliGemmaWithExpertModel(nn.Module):
         # reference: https://hugging-face.cn/docs/transformers/model_doc/paligemma
         # reference: https://hugging-face.cn/docs/transformers/model_doc/gemma
 
-        vlm_config_hf = CONFIG_MAPPING["paligemma"]()
-        vlm_config_hf._vocab_size = 257152  # noqa: SLF001
-        vlm_config_hf.image_token_index = 257152
-        # text_config is set as GemmaConfig by default
-        vlm_config_hf.text_config.hidden_size = vlm_config.width
-        vlm_config_hf.text_config.intermediate_size = vlm_config.mlp_dim
-        vlm_config_hf.text_config.num_attention_heads = vlm_config.num_heads
-        vlm_config_hf.text_config.head_dim = vlm_config.head_dim
-        vlm_config_hf.text_config.num_hidden_layers = vlm_config.depth
-        vlm_config_hf.text_config.num_key_value_heads = vlm_config.num_kv_heads
-        vlm_config_hf.text_config.hidden_activation = "gelu_pytorch_tanh"
-        vlm_config_hf.text_config.torch_dtype = "float32"
-        vlm_config_hf.text_config.vocab_size = 257152
-        vlm_config_hf.text_config.use_adarms = use_adarms[0]
-        vlm_config_hf.text_config.adarms_cond_dim = vlm_config.width if use_adarms[0] else None
-        vlm_config_hf.vision_config.intermediate_size = 4304
-        vlm_config_hf.vision_config.projection_dim = 2048
-        vlm_config_hf.vision_config.projector_hidden_act = "gelu_fast"
-        vlm_config_hf.vision_config.torch_dtype = "float32"
+        vlm_config_hf = make_paligemma_config(vlm_config, use_adarms=use_adarms[0])
 
         if use_adarms[1]:
             action_adarms_cond_dim = action_expert_config.width

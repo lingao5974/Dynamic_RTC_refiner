@@ -4,7 +4,7 @@ import dataclasses
 
 import torch
 
-from openpi.models_pytorch.pi0_pytorch import make_att_2d_masks
+from openpi.models_pytorch.model_utils import make_att_2d_masks
 
 
 @dataclasses.dataclass(frozen=True)

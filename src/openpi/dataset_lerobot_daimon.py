@@ -13,9 +13,9 @@ import numpy as np
 import torch
 from tqdm import tqdm
 
-from openpi.daimon_action_layout import DAIMON_ARM_JOINT_DIM
 from openpi.daimon_action_layout import DAIMON_ACTION_COLUMNS
 from openpi.daimon_action_layout import DAIMON_ACTION_DIM
+from openpi.daimon_action_layout import DAIMON_ARM_JOINT_DIM
 from openpi.daimon_action_layout import DAIMON_MAX_ACTION_INDEX
 from openpi.daimon_action_layout import DAIMON_STATE_COLUMNS
 from openpi.daimon_action_layout import DAIMON_STATE_DIM
@@ -58,9 +58,7 @@ class _StreamingZScore:
     def update(self, values: np.ndarray, mask: np.ndarray | None = None) -> None:
         values = np.asarray(values, dtype=np.float64).reshape(-1, self.count.size)
         valid = (
-            np.ones(values.shape, dtype=bool)
-            if mask is None
-            else np.asarray(mask, dtype=bool).reshape(values.shape)
+            np.ones(values.shape, dtype=bool) if mask is None else np.asarray(mask, dtype=bool).reshape(values.shape)
         )
         if np.any(valid & ~np.isfinite(values)):
             raise ValueError("Cannot compute z-score statistics: valid state/action values contain NaN or Inf")
@@ -170,7 +168,9 @@ def _relative_video_path(info: dict, video_key: str, episode_file: Path) -> str:
     file_name = episode_file.with_suffix(".mp4").name
     chunk_index = int(chunk_name.split("-")[-1])
     file_index = int(episode_file.stem.split("-")[-1])
-    video_path_template = str(info.get("video_path", "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4"))
+    video_path_template = str(
+        info.get("video_path", "videos/{video_key}/chunk-{chunk_index:03d}/file-{file_index:03d}.mp4")
+    )
     return video_path_template.format(
         video_key=video_key,
         chunk_index=chunk_index,
@@ -201,7 +201,9 @@ def _read_tasks_by_index(dataset_dir: Path) -> dict[int, str]:
                 if not line:
                     continue
                 row = json.loads(line)
-                value = str(row.get("task") or row.get("prompt") or row.get("instruction") or row.get("name") or "").strip()
+                value = str(
+                    row.get("task") or row.get("prompt") or row.get("instruction") or row.get("name") or ""
+                ).strip()
                 if value:
                     out[int(row.get("task_index", i))] = value
         return out
@@ -385,9 +387,7 @@ def _read_video_rgb(video_path: Path, image_size: int) -> np.ndarray:
     return np.asarray(frames, dtype=np.uint8)
 
 
-def _read_video_rgb_frames_opencv(
-    video_path: Path, frame_indices: np.ndarray, *, image_size: int
-) -> np.ndarray:
+def _read_video_rgb_frames_opencv(video_path: Path, frame_indices: np.ndarray, *, image_size: int) -> np.ndarray:
     """Seek once and decode only the span needed by one camera/tactile history.
 
     Use the same resize and BGR-to-RGB conversion as the full episode reader.
@@ -726,7 +726,9 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             )
         return episode_dirs
 
-    def _split_episode_dirs(self, episode_dirs: list[_EpisodeSource]) -> tuple[list[_EpisodeSource], list[_EpisodeSource]]:
+    def _split_episode_dirs(
+        self, episode_dirs: list[_EpisodeSource]
+    ) -> tuple[list[_EpisodeSource], list[_EpisodeSource]]:
         """按 episode 维度切分 train/val。
 
         这里不是按单帧随机切分，而是整个 episode 进入 train 或 val。这样验证集
@@ -760,10 +762,12 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         """
         first_row = _read_first_lerobot_row(source.path, source.dataset_dir, source.prompt)
         length_30hz = _count_lerobot_rows(source.path)
-        left_path = source.dataset_dir / first_row[f"observation.tactile_videos.sensor_left.{self.tactile_modality}.path"]
-        right_path = source.dataset_dir / first_row[
-            f"observation.tactile_videos.sensor_right.{self.tactile_modality}.path"
-        ]
+        left_path = (
+            source.dataset_dir / first_row[f"observation.tactile_videos.sensor_left.{self.tactile_modality}.path"]
+        )
+        right_path = (
+            source.dataset_dir / first_row[f"observation.tactile_videos.sensor_right.{self.tactile_modality}.path"]
+        )
         camera_f_path = source.dataset_dir / first_row["observation.images.camera_f.path"]
         camera_l_path = source.dataset_dir / first_row["observation.images.camera_l.path"]
 
@@ -883,8 +887,7 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
                 [int(row[f"{right_key}.frame_indices"][0]) for row in rows], dtype=np.int64
             ),
             "prompts": [
-                (str(row.get("prompt") or row.get("task") or info.prompt).strip() or info.prompt)
-                for row in rows
+                (str(row.get("prompt") or row.get("task") or info.prompt).strip() or info.prompt) for row in rows
             ],
         }
         if self.daimon_video_backend == "episode_cache":
@@ -1021,9 +1024,7 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
         if weights.ndim != 2:
             raise ValueError(f"action_mask must have shape (T,D), got {weights.shape}")
         if not 0 <= first_supervised_step <= weights.shape[0]:
-            raise ValueError(
-                f"first_supervised_step must be in [0, {weights.shape[0]}], got {first_supervised_step}"
-            )
+            raise ValueError(f"first_supervised_step must be in [0, {weights.shape[0]}], got {first_supervised_step}")
         weights[:first_supervised_step] = 0.0
         return weights
 
@@ -1102,12 +1103,8 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             get_daimon_prediction_start(action_index),
         )
 
-        left_tactile = self._read_tactile_history(
-            episode, "left_defm", indexed_frame_idx, info.left_tactile_len
-        )
-        right_tactile = self._read_tactile_history(
-            episode, "right_defm", indexed_frame_idx, info.right_tactile_len
-        )
+        left_tactile = self._read_tactile_history(episode, "left_defm", indexed_frame_idx, info.left_tactile_len)
+        right_tactile = self._read_tactile_history(episode, "right_defm", indexed_frame_idx, info.right_tactile_len)
 
         front_frame_idx = int(episode["front_frame_indices"][frame_idx])
         left_camera_frame_idx = int(episode["left_camera_frame_indices"][frame_idx])
@@ -1414,8 +1411,7 @@ class DaimonLeRobotDataset(torch.utils.data.Dataset):
             raw_actions = np.stack([self._raw_action_at(episode, int(i)) for i in action_indices], axis=0)
 
             indexed_frames = np.clip(
-                frame_idx
-                + np.arange(min(DAIMON_MAX_ACTION_INDEX + 1, self.action_horizon), dtype=np.int64),
+                frame_idx + np.arange(min(DAIMON_MAX_ACTION_INDEX + 1, self.action_horizon), dtype=np.int64),
                 0,
                 info.length_30hz - 1,
             )

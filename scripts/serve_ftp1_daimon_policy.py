@@ -108,7 +108,7 @@ def main() -> None:
     from openpi.models_pytorch.ftp1_model_config import FTP1_SINGLE_ARM_ACTION_REP_DIM
     from openpi.policies import FTP1InferenceWrapper
     from openpi.serving.websocket_policy_server import WebsocketPolicyServer
-    from scripts.train_pytorch import init_logging
+    from openpi.training.runtime import init_logging
 
     parser = argparse.ArgumentParser("Serve an FTP1 checkpoint over the openpi websocket protocol.")
     parser.add_argument("--checkpoint_dir", required=True, help="Checkpoint step dir or parent checkpoint dir.")

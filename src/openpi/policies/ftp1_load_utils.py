@@ -17,7 +17,6 @@ import torch
 import openpi.models_pytorch.ftp1_model_config as ftp1_model_config
 import openpi.models_pytorch.ftp1_pytorch
 
-
 _SKIP_CHECKPOINT_KEYS = {
     "paligemma_with_expert.gemma_expert.lm_head.weight",
     "paligemma_with_expert.gemma_tactile_expert.lm_head.weight",
@@ -45,7 +44,9 @@ def _filter_checkpoint_state_dict(
     return filtered_state_dict
 
 
-def _detach_tactile_tokenizers_for_checkpoint_io(model_to_process: torch.nn.Module) -> list[tuple[torch.nn.Module, torch.nn.ModuleDict]]:
+def _detach_tactile_tokenizers_for_checkpoint_io(
+    model_to_process: torch.nn.Module,
+) -> list[tuple[torch.nn.Module, torch.nn.ModuleDict]]:
     """Temporarily remove student/EMA tactile tokenizer ModuleDicts before state_dict load."""
     detached_tokenizers: list[tuple[torch.nn.Module, torch.nn.ModuleDict]] = []
     for attr_name in ("hpt_tactile_encoder", "ema_hpt_tactile_encoder"):
@@ -80,7 +81,7 @@ def _load_tokenizers_from_state_dict_prefix(
     for tokenizer_key, tokenizer in tokenizers.items():
         tokenizer_prefix = f"{prefix}{tokenizer_key}."
         tokenizer_state_dict = {
-            key[len(tokenizer_prefix):]: value
+            key[len(tokenizer_prefix) :]: value
             for key, value in checkpoint_state_dict.items()
             if key.startswith(tokenizer_prefix)
         }
@@ -173,9 +174,7 @@ def _load_ftp1_model_weights(
         )
         logging.info(f"Loaded inline HPT tokenizers from model.safetensors: {num_loaded} loaded, {num_missing} missing")
     elif hpt_tactile_encoder is not None:
-        logging.warning(
-            f"HPT tokenizer directory not found at {hpt_tokenizer_dir}, skipping tokenizer loading"
-        )
+        logging.warning(f"HPT tokenizer directory not found at {hpt_tokenizer_dir}, skipping tokenizer loading")
 
     if ema_hpt_tactile_encoder is not None:
         ema_loaded, ema_missing = _load_tokenizers_from_state_dict_prefix(
@@ -223,7 +222,7 @@ def load_ftp1_model(
     if not model_config_path.exists():
         raise FileNotFoundError(f"model_config.json not found at {model_config_path}")
 
-    with open(model_config_path, "r") as f:
+    with open(model_config_path) as f:
         model_config_dict = json.load(f)
 
     if tactile_input_config_file is None and model_config_dict.get("use_tactile_input", False):
@@ -248,8 +247,8 @@ def load_ftp1_model(
             tokenizer_config_dict,
             context="FTP1TactileTokenizerConfig",
         )
-        model_config_dict["tactile_tokenizer_config"] = (
-            ftp1_model_config.FTP1TactileTokenizerConfig(**tokenizer_config_dict)
+        model_config_dict["tactile_tokenizer_config"] = ftp1_model_config.FTP1TactileTokenizerConfig(
+            **tokenizer_config_dict
         )
         logging.info(
             "Inference load disables tactile tokenizer T3-pretrained bootstrap; "
@@ -260,17 +259,12 @@ def load_ftp1_model(
         model_config_dict,
         context="FTP1ModelConfig",
     )
-    if (
-        "future_tactile_prediction" in model_config_dict
-        and hasattr(ftp1_model_config, "FutureTactilePredictionConfig")
-    ):
+    if "future_tactile_prediction" in model_config_dict and hasattr(ftp1_model_config, "FutureTactilePredictionConfig"):
         future_tactile_cfg = model_config_dict["future_tactile_prediction"]
         if isinstance(future_tactile_cfg, dict):
             future_tactile_cfg = dict(future_tactile_cfg)
             if "branch_mode" in future_tactile_cfg and "attention_fusion" not in future_tactile_cfg:
-                future_tactile_cfg["attention_fusion"] = (
-                    future_tactile_cfg.pop("branch_mode") == "attention_fusion"
-                )
+                future_tactile_cfg["attention_fusion"] = future_tactile_cfg.pop("branch_mode") == "attention_fusion"
             model_config_dict["future_tactile_prediction"] = ftp1_model_config.FutureTactilePredictionConfig(
                 **future_tactile_cfg
             )

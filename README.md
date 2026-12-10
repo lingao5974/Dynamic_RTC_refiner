@@ -1,224 +1,87 @@
-# FTP-1: A Generalist Foundation Tactile Policy Across Tactile Sensors for Contact-Rich Manipulation
+# FTP1 Dynamic RTC Refiner
 
-<p align="center">
-  <a href="https://arxiv.org/abs/2606.13102">
-    <img src="https://img.shields.io/badge/Arxiv-2606.13102-b31b1b" alt="Arxiv">
-  </a>
-  <a href="https://ftp1-policy.github.io/">
-    <img src="https://img.shields.io/badge/%F0%9F%8C%90%20Project%20Page-Website-4f8f8b" alt="Project Page">
-  </a>
-  <a href="https://huggingface.co/MJJJJ1064/ftp1_v0426_50kstep">
-    <img src="https://img.shields.io/badge/%F0%9F%A4%97%20Model-ftp1__v0426__50kstep-f2a93b" alt="Model">
-  </a>
-  <a href="https://www.modelscope.cn/datasets/Eureka1064/FTP-1-Dataset">
-    <img src="https://img.shields.io/badge/%F0%9F%A4%97%20Dataset-FTP--1--Dataset-ff6f61" alt="Dataset">
-  </a>
-  <a href="./README.md">
-    <img src="https://img.shields.io/badge/English-README-5865a6" alt="English">
-  </a>
-  <a href="./README_zh.md">
-    <img src="https://img.shields.io/badge/%E4%B8%AD%E6%96%87-README-b06a4e" alt="中文">
-  </a>
-  <a href="#feishu-group">
-    <img src="https://img.shields.io/badge/Feishu-Group-2f6bff" alt="Feishu Group">
-  </a>
-</p>
+FTP1 v17 的触觉 VLA 训练、RTC 动作更新和独立夹爪修复。仓库包含模型、数据加载、训练、权重加载以及 WebSocket 服务与执行接口。
 
-<p align="center">
-  <img src="./assets/teaser.png" alt="FTP-1 Overview" width="100%">
-</p>
+VLA 每个 chunk 输出 30 个动作。前 6 个 Euler 步使用起点图像、文本和机器人状态，后 4 步加入左右最近 6 帧触觉。同一 chunk 的 RTC 更新复用图文缓存和原始 `x(0.4)`，刷新触觉后重算后 4 步。
 
-## Table of Contents
+![VLA、触觉、RTC 和夹爪修复](assets/diagrams/ftp1_v17_dit_rtc_fs_vector_zh.png)
 
-- [1. Introduction](#introduction)
-- [2. Model & Dataset Download](#model-dataset-download)
-- [3. Installation](#installation)
-- [4. Post-Training of FTP-1 Model](#post-training-of-ftp1-model)
-  - [4.1. Data Preparation](#data-preparation)
-  - [4.2. Post-Training](#post-training)
-  - [4.3. FTP-1 Inference](#ftp1-inference)
-  - [4.4. Evaluation on UniVTAC](#evaluation-on-univtac)
-- [5. Pre-Training of FTP-1 Model](#pre-training-of-ftp1-model)
-- [6. Acknowledgment](#acknowledgment)
+## 安装
 
-<a id="introduction"></a>
-## 1. Introduction
-
-FTP-1 is the first the first generalist foundation tactile policy pretrained to acquire transferable tactile manipulation abilities across diverse sensors and embodiments.
-
-By **“generalist”**, we mean:
-
- - **Sensor-general**: FTP-1 supports a wide range of tactile sensing modalities, including image-based, array-based, and state-based tactile sensors.
- - **Data-scaled**: FTP-1 is pretrained on approximately 3,000 hours of large-scale, heterogeneous tactile manipulation data, spanning human demonstrations, dexterous hands, and gripper-based robots.
- - **Embodiment-transferable**: FTP-1 can be fine-tuned across diverse sensors and robot embodiments, and can even transfer to unseen sensors and platforms with measurable performance gains.
-
-This repository contains the FTP-1 codebase and tutorials for fine-tuning FTP-1 on downstream tactile manipulation tasks. It also includes the code used for FTP-1 pretraining.
-
-
-<a id="model-dataset-download"></a>
-## 2. Model & Dataset Download
-
-- **Model Checkpoints**
-
-| Model Name | Huggingface Repository | ModelScope Repository  | Description |
-| :--- | :--- | :--- | :--- |
-| ftp1_pretrain_v0426_50kstep | [🤗 ftp1_v0426_50kstep](https://huggingface.co/MJJJJ1064/ftp1_v0426_50kstep) | [🤖 ftp1_v0426_50kstep](https://www.modelscope.cn/models/michaelyuancb/ftp1_v0426_50kstep)  | Our v0426 generalist tactile policy with 50k pretraining steps |
-| ftp1_univtac_finetune | [🤗 ftp1_univtac_finetune](https://huggingface.co/MJJJJ1064/ftp1_univtac_finetune) | [🤖 ftp1_univtac_finetune](https://www.modelscope.cn/models/michaelyuancb/ftp1_univtac_finetune)  | FTP-1-v0426 finetuned on UniVTAC benchmark, including 6 task checkpoints |
-
-- **Pretrained Datasets**
-
-| Model Name | Huggingface Repository | ModelScope Repository  | Description |
-| :--- | :--- | :--- | :--- |
-| FTP-1-Dataset | [🤗 FTP-1-Dataset](https://huggingface.co/datasets/MJJJJ1064/FTP-1-Dataset) | [🤖 FTP-1-Dataset](https://www.modelscope.cn/datasets/Eureka1064/FTP-1-Dataset)  | Our dataset used to pretrain FTP-1 model |
-
-
-<a id="installation"></a>
-## 3. Installation
-
-This repository is built on top of [openpi](https://github.com/Physical-Intelligence/openpi) and follows a very similar setup process.
+使用 Linux、Python 3.11 或 3.12。以下命令在仓库根目录执行。
 
 ```bash
-GIT_LFS_SKIP_SMUDGE=1 uv sync
-GIT_LFS_SKIP_SMUDGE=1 uv pip install -e .
-cp -r ./src/openpi/models_pytorch/transformers_replace/* .venv/lib/python3.11/site-packages/transformers/
+python -m pip install uv
+GIT_LFS_SKIP_SMUDGE=1 uv sync --locked --dev
+uv run --locked python scripts/install_transformers.py
 ```
 
-For additional environment details, see [README_openpi.md](./README_openpi.md).
+`uv sync` 同时安装本仓库和本地 `openpi-client`。模型使用 PyTorch 2.7.1、TorchVision 0.22.1 和 Transformers 4.53.2。最后一条命令将仓库随附的 Gemma、PaliGemma、SigLIP 实现安装到当前 Python 环境，用于动作专家和触觉专家。首次使用 PaliGemma tokenizer 时会下载到 `~/.cache/openpi`，也可以用 `OPENPI_DATA_HOME` 指定已有缓存。
 
-<a id="post-training-of-ftp1-model"></a>
-## 4. Post-Training of FTP-1 Model
+## 训练 VLA
 
-We use [UniVTAC](https://univtac.github.io/) as an example domain to illustrate the full FTP-1 fine-tuning workflow for sensor-specific and embodiment-specific tasks.
-
-<a id="data-preparation"></a>
-### 4.1. Data Preparation
-
-The FTP-1 training pipeline is based on the zarr data format. Before training, the original dataset must be converted into zarr files that follow the FTP-1-compatible key convention. For details, see [data_processing/README.md](./data_processing/README.md).
-
-<a id="post-training"></a>
-### 4.2. Post-Training
-
-Example fine-tuning scripts are provided in `scripts_exp_zarr/univtac`. First, prepare a dataset configuration file based on the zarr data generated in the previous step. An example is available at:
+VLA 的 RTC 入口读取增强后的原始 episode。每条轨迹包含 `robot_change.csv`、`sync_index.csv`、两路相机视频和左右 `defm_change.mp4`。先计算与训练数据对应的归一化统计。
 
 ```bash
-scripts_exp_zarr/univtac/dataset_univtac.json
+DATA_DIR=/path/to/raw_episodes \
+ASSETS_BASE_DIR=/path/to/norm_assets \
+bash scripts/compute_norm_stats.sh
 ```
 
-Then compute normalization statistics for the UniVTAC domain:
+从已有 VLA 权重微调 30,000 步。
 
 ```bash
-bash scripts_exp_zarr/univtac/compute_norm_stats_univtac_example.sh
+DATA_DIR=/path/to/raw_episodes \
+ASSETS_BASE_DIR=/path/to/norm_assets \
+PYTORCH_WEIGHT_PATH=/path/to/initial_vla_checkpoint \
+CHECKPOINT_BASE_DIR=/path/to/checkpoints \
+EXP_NAME=ftp1_v17_30k NUM_TRAIN_STEPS=30000 \
+bash scripts/train_vla.sh
 ```
 
-The resulting normalization files are saved under the `assets/` directory. For embodiments already seen during pretraining, we recommend reusing the pretrained normalization assets instead of recomputing them from scratch. You can copy the relevant files from the pretrained checkpoint listed in [Model & Dataset Download](#model-dataset-download). For sensors already seen during pretraining, we also recommend initializing the tactile encoder from the pretrained checkpoint. See the checkpoint's `hpt_tokenizer/` and `normalization/` directories in downloaded pretrained checkpoint folder. Once normalization is ready, start fine-tuning with:
+默认使用 8 张 GPU、全局 batch 192 和 bfloat16。可通过 `CUDA_VISIBLE_DEVICES`、`BATCH_SIZE` 调整设备和批量。设置 `PYTHON_BIN` 可以选择当前已安装的 Python 环境；使用 uv 环境时可先执行 `source .venv/bin/activate`。多数据集使用逗号分隔的 `DATA_DIRS`。
+
+归一化和训练使用相同的数据目录及参数。模型保存目录采用零基训练步编号，完成 30,000 步对应 `29999`。训练时按去噪时间启用触觉，`t > 0.4` 关闭，`t <= 0.4` 开启。
+
+## 训练夹爪修复
+
+夹爪训练读取 LeRobot v3 数据集，按原始 90 Hz 子帧生成相邻位置差标签。冻结 VLA 的图文特征，左右触觉共享 ViT，三路各 768 维，拼接后由 `2304 → 256 → 64 → 1` 回归头预测夹爪单步位移。
 
 ```bash
-bash scripts_exp_zarr/univtac/train_univtac_example.sh
+DATA_DIR=/path/to/lerobot_dataset \
+VTLA_CHECKPOINT_DIR=/path/to/vla_checkpoint/29999 \
+OUTPUT_DIR=/path/to/gripper_run \
+GPUS_PER_NODE=1 CUDA_VISIBLE_DEVICES=0 BATCH_SIZE=32 \
+bash scripts/train_gripper.sh
 ```
 
-Some important parameters in `train_univtac_example.sh` and `train_univtac_example_swanlab.sh` are worth checking before you launch a real run:
+单机多卡可设置 `GPUS_PER_NODE=8`、`CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7` 和 `BATCH_SIZE=320`。默认训练 100 轮，每个训练 batch 的快接触与双侧接触样本各占一半，按 episode 留出验证集。输出 `best.pt` 用于推理，`last.pt` 用于续训。
 
-- `repo_id` and `exp_name`: control how normalization assets and checkpoints are named and organized.
-- `dataset_config_path`: points to the dataset JSON used for training, including the zarr paths for each domain.
-- `checkpoint_base_dir`, `assets_base_dir`, and `OPENPI_DATA_HOME`: define where checkpoints, normalization files, and runtime cache are stored.
-- `pytorch_weight_path`: specifies the pretrained FTP-1 or $\pi_{0.5}$ checkpoint used for initialization.
-- `batch_size`, `num_train_steps`, `lr_warmup_steps`, `lr_peak_lr`, and `lr_decay_lr`: define the main optimization scale and learning-rate schedule.
-- `state_input_mode` and `model_tactile_expert_variant`: control the model input formulation and the tactile expert backbone used by the policy.
-- `proprioception_pose_rep`, `action_pose_rep`, `proprioception_joint_rep`, and `action_joint_rep`: define the representation format for robot state and action, and should stay consistent with dataset preparation and normalization.
-- `CUDA_VISIBLE_DEVICES`, `pytorch_training_precision`, and `use_torch_compile`: control device allocation and performance-related runtime settings.
+标签为 `1000 × (g[n+1] − g[n])`，预测接口会除以 1000，返回 CSV 原始位置单位下的完整单步位移。该缩放因子用于训练数值尺度。训练器、采样器和模型均在当前仓库中。
 
-If you want to log runs with [SwanLab](https://swanlab.cn/), use:
+## 推理与执行
 
 ```bash
-bash scripts_exp_zarr/univtac/train_univtac_example_swanlab.sh
+uv run python scripts/serve_ftp1_daimon_policy.py \
+  --checkpoint_dir /path/to/vla_checkpoint/29999 \
+  --device cuda:0 --port 8000 --gripper-repair
 ```
 
-This launcher keeps the same training parameters but additionally sets the SwanLab environment variables, including `SWANLAB_API_KEY`, `SWANLAB_SAVE_DIR`, and `SWANLAB_LOG_DIR`.
+服务缓存每个 chunk 的图文 K/V 和 `x(0.4)`，返回动作、左右接触预测及供夹爪模块读取的 VLM 特征。夹爪动作槽为 92，反归一化后表示相对 chunk 起点的累计位置变化；`joint_gripper_actions[:, 6]` 已加回起点状态。
 
-<a id="ftp1-inference"></a>
-### 4.3. FTP-1 Inference
+仓库还保留 30 Hz 毫米残差接口，用于相对基础计划的额外修正。其训练入口为 `scripts/train_daimon_gripper_repair.py`，部署入口为 `scripts/execute_daimon_tactile_rtc.py`，需要现场驱动适配器、毫米标定和配对专家修正日志。上面的 90 Hz `best.pt` 与该接口的 `repair.pt` 输出语义不同，加载器会校验格式。30 Hz 执行器在 RTC 交接时根据实际游标和实测夹爪位置，一次性对齐全部未执行后缀，并从零累计交接后的新修正。
 
-To instantiate a trained FTP-1 checkpoint for standalone inference, the recommended entry point is `FTP1InferenceWrapper` in `src/openpi/policies/ftp1_inference_wrapper.py`. This wrapper handles checkpoint loading, input normalization, and action denormalization.
+离线动作回放使用 `scripts/eval_daimon_tactile_rtc.py`，夹爪离线评估使用 `scripts/eval_gripper.py`。各入口可通过 `--help` 查看参数。
 
-```python
-from openpi.policies import FTP1InferenceWrapper
-import numpy as np
+## 目录
 
-wrapper = FTP1InferenceWrapper(
-    checkpoint_dir="/path/to/checkpoint/7999",
-    domain_name="your_domain_name",
-    device="cuda",
-    num_inference_steps=10,
-)
-
-images = {
-    "camera_ego_rgb_0": np.zeros((224, 224, 3), dtype=np.uint8),
-}
-state = np.zeros((1, wrapper.get_state_dim()), dtype=np.float32)
-prompt = "insert the tube"
-tactiles = {
-    "right_tactile_gripper": np.zeros((1, 2, 224, 224, 3), dtype=np.float32),
-}
-tactile_function_areas = {
-    "right_tactile_gripper": [0, 1],
-}
-tactile_sensors = {
-    "right_tactile_gripper": "GelSightMini",
-}
-
-action = wrapper.infer(
-    images=images,
-    state=state,
-    prompt=prompt,
-    tactiles=tactiles,
-    tactile_function_areas=tactile_function_areas,
-    tactile_sensors=tactile_sensors,
-)
+```text
+src/openpi/models_pytorch/     VLA、触觉编码器、夹爪模型
+src/openpi/training/           VLA 训练、配置、DDP、checkpoint 与验证
+src/openpi/policies/           checkpoint 加载、归一化与 RTC 缓存
+src/openpi/dataset_*.py        原始轨迹和 LeRobot 数据加载
+scripts/                      训练、归一化、服务与离线评估入口
+packages/openpi-client/        WebSocket 客户端和执行适配接口
 ```
 
-In the current `FTP1InferenceWrapper` path, you normally do **not** need to manage `batch_size` explicitly: the wrapper is effectively a single-sample inference API and internally uses batch size `1`. However, you still need to respect the input time dimension `T`:
-
-- `images` are usually passed as single frames with shape `(H, W, 3)`; the wrapper adds the batch dimension automatically.
-- `state` should be shaped as `(T, state_dim)`. For most current FTP-1 checkpoints, `T=1` is the standard choice because inference typically uses only the current state (`disable_history=True` by default).
-- `tactiles` should be shaped as `(T, num_areas, ...)`, and in most standard online inference setups this also means `T=1`.
-
-The returned `action` is a denormalized action chunk with shape `(action_horizon, action_dim)`, where `action_horizon` is determined by the checkpoint config (FTP-1 default is 32). In most setups, you execute the first step or a short prefix of this chunk in the environment, then re-run inference with the latest observation.
-
-For standard FTP-1 tactile checkpoints, you should provide `tactiles`, `tactile_function_areas`, and `tactile_sensors` to `wrapper.infer(...)` as shown above. Only if the checkpoint itself was trained without tactile input can these arguments be omitted. The full input/output specification and a more complete example are documented directly in `src/openpi/policies/ftp1_inference_wrapper.py`.
-
-For checkpoint-loading and debugging only, see `scripts/zarr_infer_ftp1.py`, which loads a checkpoint and drops into `pdb` for manual inspection.
-
-<a id="evaluation-on-univtac"></a>
-### 4.4. Evaluation on UniVTAC
-
-We provide FTP-1 installation instructions for the UniVTAC benchmark environment in [UniVTAC/Installation_FTP1.md](./UniVTAC/Installation_FTP1.md). After setup, run:
-
-```bash
-cd UniVTAC
-bash scripts/shell/eval_ftp1_batch.sh
-```
-
-This will launch evaluation. Results are saved in `UniVTAC/eval_results`.
-
-You can also directly download our fine-tuned checkpoints and evaluate them without running fine-tuning yourself.
-
-<a id="pre-training-of-ftp1-model"></a>
-## 5. Pre-Training of FTP-1 Model
-
-For a lightweight pretraining example, refer to `scripts_exp_zarr/pretrain_small`, which provides a minimal recipe for normalization-statistics computation and FTP-1 pretraining launch.
-
-When training on multiple domains jointly, FTP-1 automatically uses its heterogeneous pretraining infrastructure. This infrastructure assigns samples from different domains to separate GPUs so that samples within each GPU batch share the same data format, enabling efficient large-scale heterogeneous training. Gradients of domain-specific modules are updated independently, while gradients of shared modules are merged before the joint update.
-
-<a id="acknowledgment"></a>
-## 6. Acknowledgment
-
-This repository is based on the code from [OpenPi](https://github.com/Physical-Intelligence/openpi), [MotionTrans](https://motiontrans.github.io/), [MotionTrans-Pi](https://github.com/michaelyuancb/motiontrans-pi0), [UniVTAC](https://github.com/univtac/UniVTAC) and [T3-Encoder](https://github.com/alanzjl/t3). We sincerely appreciate their contribution to the open-source community, which have significantly supported this project. We also sincerely thank our AI-collaborators [Codex](https://chatgpt.com/codex/) and [ClaudeCode](https://code.claude.com/).
-
-<a id="feishu-group"></a>
-## 7. Feishu Group / 飞书交流群
-
-<p align="center">
-  <a href="./assets/FTP1_feishugroup.jpg">
-    <img src="./assets/FTP1_feishugroup.jpg" alt="Feishu Group / 飞书交流群" width="320">
-  </a>
-</p>
+实现与维护约定见 `.claude/skills/`。许可证与模型使用条件见 `LICENSE`、`LICENSE_GEMMA.txt`，源码基于 [OpenPI](https://github.com/Physical-Intelligence/openpi)。

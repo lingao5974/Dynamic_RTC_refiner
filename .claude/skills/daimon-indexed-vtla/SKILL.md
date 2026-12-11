@@ -9,7 +9,7 @@ description: Maintain VLA v17 tactile VLA training, normalization, staged denois
 
 `requirements.txt` 是供 Conda 环境中 pip 安装的运行依赖清单，包含两个本地可编辑包，由 `uv export --frozen --no-dev --no-hashes --output-file requirements.txt` 从开发锁文件导出。修改依赖后同时更新 uv.lock 和该清单，用户安装流程只使用 Conda 和 pip。
 
-用户要求参数直接写在三个根目录启动脚本顶部的配置区，使用清楚的数组、数字和路径赋值，不读取外部配置文件。三个独立入口依次为 `bash compute_norm_stats.sh`、`bash train_vla.sh`、`bash train_gripper.sh`，下方执行区负责校验和传递参数。每个 DATASET_DIRS 数组逐行列出数据；归一化和 VLA 的数据列表、RUN_DIR、VAL_RATIO 必须一致。归一化只由第一个入口计算；VLA 启动前检查已有归一化，不能隐式重算。当前 VLA 为 8 卡、全局 batch 240（每卡 30）、总计 100000 步，最终索引 99999。GPU 进程数从 GPU_IDS 计算，避免继承终端中的旧 NUM_GPUS。当前脚本保留已有 240 实验的实际路径，输出父目录 b184 为历史名称，不能因重命名而破坏续训。参数显式写入脚本是用户指定的优先要求。
+用户要求参数直接写在三个根目录启动脚本顶部的配置区，使用清楚的数组、数字和路径赋值，不读取外部配置文件。三个独立入口依次为 `bash compute_norm_stats.sh`、`bash train_vla.sh`、`bash train_gripper.sh`，下方执行区负责校验和传递参数。每个 DATASET_DIRS 数组逐行列出数据；归一化和 VLA 的数据列表、RUN_DIR、VAL_RATIO 必须一致。归一化只由第一个入口计算；VLA 启动前检查已有归一化，不能隐式重算。当前 VLA 为 8 卡、全局 batch 224（每卡 28）、总计 100000 步，最终索引 99999。GPU 进程数从 GPU_IDS 计算，避免继承终端中的旧 NUM_GPUS。当前脚本保留历史实验路径，输出父目录 b184、实验名 b240 为历史名称，不能因重命名而破坏续训；续训时核对 batch 与原实验一致。参数显式写入脚本是用户指定的优先要求。
 
 断点续训使用 `bash train_vla.sh --resume`，或将配置区 RESUME 设为 true，保持数据、归一化、batch、RUN_DIR 和 EXP_NAME 不变。配置区 INITIAL_CHECKPOINT 只用于新实验；根入口在续训时清除初始任务权重和 VLM 初始化路径，内部恢复最近完整 checkpoint 的模型、优化器、计步，忽略半写入目录。保存的 `global_step` 是已完成更新的索引，加载后返回 `global_step + 1`，避免重复执行保存时的更新。NUM_TRAIN_STEPS 是最终总更新数，不是本次额外更新数。夹爪同理使用 `bash train_gripper.sh --resume`，从原输出目录的 last.pt 恢复。
 

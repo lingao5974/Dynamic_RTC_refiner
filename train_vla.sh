@@ -11,12 +11,12 @@ DATASET_DIRS=(
   "/workspace/mnt/lingao/data/sl_tactile/sl_tactile_change/1209_chip_SL01"
   "/workspace/mnt/lingao/data/sl_tactile/sl_tactile_change/1209_chip_SL02"
 )
-# 沿用现有目录以恢复 5000 检查点；目录中的 b184 是历史名称。
+# 沿用现有实验目录；目录中的 b184、实验名中的 b240 是历史名称。
 RUN_DIR="/workspace/mnt/lingao/checkpoints/dynamic_rtc_refiner/chip_1208_1209_sl01_sl02_b184_100k_20261210_220326"
 EXP_NAME="chip_1208_1209_sl01_sl02_b240_100k"
 INITIAL_CHECKPOINT="/workspace/mnt/lingao/checkpoints/vtla_fs/from_code/ftp/ftp1/daimon_tactile_rtc_v17_chip_hold_30k/29999"
 GPU_IDS="0,1,2,3,4,5,6,7"
-BATCH_SIZE=240                 # 全部 GPU 合计；8 卡时每卡 30
+BATCH_SIZE=224                 # 全部 GPU 合计；8 卡时每卡 28
 NUM_TRAIN_STEPS=100000         # 总训练步数，包含续训前已经完成的步数
 NUM_WORKERS=4                 # 每张卡的数据加载进程数
 LOG_INTERVAL=10

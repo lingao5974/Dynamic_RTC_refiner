@@ -2,8 +2,6 @@
 
 分段触觉 VLA 训练、RTC 异步动作更新和独立夹爪修复。
 
-![模型结构](assets/diagrams/dynamic_rtc_refiner_zh.png)
-
 ## 安装
 
 Linux + NVIDIA GPU，使用 Conda。在仓库根目录执行：
@@ -34,11 +32,11 @@ bash install.sh
 
 ```bash
 bash compute_norm_stats.sh  # 只计算这四份数据的归一化
-bash train_vla.sh           # VLA：8 卡，全局 batch 240，100000 步
+bash train_vla.sh           # VLA：8 卡，全局 batch 224，100000 步
 bash train_gripper.sh       # VLA 完成后训练夹爪：全局 batch 320，100 轮
 ```
 
-当前 `GPU_IDS="0,1,2,3,4,5,6,7"`，VLA 每卡 30 个样本，240 是所有卡合计的 batch。数据支持增强后的原始 episode 和 LeRobot v3。换数据时新建 `RUN_DIR` / `EXP_NAME`，重新计算归一化；VLA 启动和续训都不会自动重算归一化。
+当前 `GPU_IDS="0,1,2,3,4,5,6,7"`，VLA 每卡 28 个样本，224 是所有卡合计的 batch。数据支持增强后的原始 episode 和 LeRobot v3。换数据时新建 `RUN_DIR` / `EXP_NAME`，重新计算归一化；VLA 启动和续训都不会自动重算归一化。
 
 每个 chunk 输出 30 步动作；前 6 个去噪步关闭触觉，后 4 步读取左右最近 6 帧触觉。RTC 复用图文缓存和原始 `x(0.4)`，只重跑后 4 步。
 
@@ -57,7 +55,7 @@ bash train_gripper.sh --resume
 
 按需执行要恢复的那一条。VLA 自动选择最近的完整 checkpoint，恢复权重、优化器，从已保存步骤的下一步训练，达到**总计 100000 步**后结束。默认每 1000 步保存一次。`--resume` 会忽略配置中的初始权重路径，不会重新初始化。夹爪从 `$RUN_DIR/gripper/last.pt` 恢复模型、优化器、调度器和进度，训练到总计 100 轮。尚未产生完整 checkpoint 的实验不能续训。
 
-当前脚本保留 batch 240 实验的原输出路径，可从已有 `5000` 检查点的下一步继续。输出父目录中的 `b184` 是历史名称，实际 batch 由 `train_vla.sh` 的 `BATCH_SIZE` 决定。
+当前脚本保留历史实验输出路径。输出父目录中的 `b184`、实验名中的 `b240` 是历史名称，实际 batch 由 `train_vla.sh` 的 `BATCH_SIZE` 决定；续训时应核对该值与原实验一致。
 
 ## 夹爪修复模型
 

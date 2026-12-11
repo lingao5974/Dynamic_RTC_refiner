@@ -389,8 +389,15 @@ if [ "${enable_file_log}" = "true" ]; then
   fi
   log_file="${LOG_FILE:-${default_log_file}}"
   echo "Writing training log to: ${log_file}"
-  echo "Command: ${RUN_CMD[*]}" | tee "${log_file}"
-  "${RUN_CMD[@]}" 2>&1 | tee -a "${log_file}"
+  printf 'Follow training with: tail -f %q\n' "${log_file}"
+  # A stalled console reader can block tee, then rank 0's logging and every
+  # other rank's gradient all-reduce. Keep worker output off the console pipe.
+  {
+    printf 'Command:'
+    printf ' %q' "${RUN_CMD[@]}"
+    printf '\n'
+    "${RUN_CMD[@]}"
+  } >"${log_file}" 2>&1
 else
   "${RUN_CMD[@]}"
 fi

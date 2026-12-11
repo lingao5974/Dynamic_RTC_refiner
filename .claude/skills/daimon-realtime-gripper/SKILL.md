@@ -9,9 +9,9 @@ description: Maintain the native 90 Hz VLM tactile gripper model and the separat
 
 ## 原生 90 Hz 模型
 
-对外训练入口：`bash train_gripper.sh`，读取与 VLA 相同的 `.env.train`，默认选择本次实验的最终 VLA 权重。内部调用 `scripts/train_gripper.sh` → `scripts/train_gripper.py`。离线评估：`scripts/eval_gripper.py`。模型：`src/openpi/models_pytorch/tactile_gripper_delta.py`。
+对外训练入口：`bash train_gripper.sh`，参数直接写在该文件顶部配置区。DATASET_DIRS 逐行列出与 VLA 相同的数据，RUN_DIR / EXP_NAME 选择 VLA 实验，VLA_STEP / VTLA_CHECKPOINT_DIR 选择基础模型，OUTPUT_DIR / CACHE_DIR 配置夹爪输出和缓存。内部调用 `scripts/train_gripper.sh` → `scripts/train_gripper.py`。离线评估：`scripts/eval_gripper.py`。模型：`src/openpi/models_pytorch/tactile_gripper_delta.py`。
 
-VLA 默认总计 100000 步，因此夹爪默认读取索引 99999 的完整 checkpoint；可通过 VTLA_CHECKPOINT_DIR 显式选择。夹爪默认 8 卡、全局 batch 320、100 轮。`bash train_gripper.sh --resume` 要求原输出目录存在 last.pt，恢复模型、优化器、调度器、混合精度 scaler、每 rank RNG 和已完成轮数，目标为 GRIPPER_EPOCHS 的总轮数。修改数据或基础 VLA 权重应新建夹爪实验和缓存，不能冒充原实验续训。
+VLA 默认总计 100000 步，因此夹爪默认读取索引 99999 的完整 checkpoint。夹爪默认 8 卡、全局 batch 320、100 轮。`bash train_gripper.sh --resume` 或配置区 RESUME=true 要求原输出目录存在 last.pt，恢复模型、优化器、调度器、混合精度 scaler、每 rank RNG 和已完成轮数，目标为 EPOCHS 的总轮数。修改数据或基础 VLA 权重应新建夹爪实验和缓存，不能冒充原实验续训。
 
 - 与原 FS 实现保持相同架构、标签、采样和训练方法。冻结当前 chunk 起点 RGB+文本的 VLM 最后层有效 token 均值；投影为 768 维。左右当前触觉共享 ViT 编码器，各输出 768 维，保留左右次序。三路拼接经过 `2304 → 256 → 64 → 1`。
 - 数据入口 `dataset_vlm_tactile_gripper.py` 读取 LeRobot v3 的 Parquet、episode 元数据与原始 90 Hz 子帧视频。只取快接触且正在闭合，以及左右同时接触的相邻子帧。每个训练 batch 两种阶段各半，按 episode 留出验证集；DDP 在每个 rank 保持阶段平衡。

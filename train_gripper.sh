@@ -1,48 +1,53 @@
 #!/usr/bin/env bash
+# VLA 完成后训练：bash train_gripper.sh；断点续训：bash train_gripper.sh --resume
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${REPO_ROOT}"
-resume_requested=false
+
+# ==================== 配置区 ====================
+DATASET_DIRS=(
+  "/workspace/mnt/lingao/data/sl_tactile/sl_tactile_change/1208_chip_SL01"
+  "/workspace/mnt/lingao/data/sl_tactile/sl_tactile_change/1208_chip_SL02"
+  "/workspace/mnt/lingao/data/sl_tactile/sl_tactile_change/1209_chip_SL01"
+  "/workspace/mnt/lingao/data/sl_tactile/sl_tactile_change/1209_chip_SL02"
+)
+RUN_DIR="/workspace/mnt/lingao/checkpoints/dynamic_rtc_refiner/chip_1208_1209_sl01_sl02_b184_100k_20261210_220326"
+EXP_NAME="chip_1208_1209_sl01_sl02_b240_100k"
+VLA_STEP=99999                 # 要使用的 VLA 检查点；100000 步训练的最终索引
+VTLA_CHECKPOINT_DIR="${RUN_DIR}/vla/dynamic_rtc_refiner/${EXP_NAME}/${VLA_STEP}"
+OUTPUT_DIR="${RUN_DIR}/gripper"
+CACHE_DIR="${RUN_DIR}/gripper_cache"
+GPU_IDS="0,1,2,3,4,5,6,7"
+BATCH_SIZE=320                 # 全部 GPU 合计；8 卡时每卡 40，接近触碰 / 双侧接触各半
+EPOCHS=100                    # 总轮数，包含续训前已经完成的轮数
+NUM_WORKERS=4
+VLM_BATCH_SIZE=4
+CACHE_WORKERS=4
+CPU_THREADS=8
+RESUME=false                  # 或直接使用 --resume
+# ==================== 执行区 ====================
+
 if [[ "$#" -gt 0 ]]; then
   case "$1" in
-    --resume) resume_requested=true; shift ;;
-    --help) echo '用法：bash train_gripper.sh [--resume] [训练参数]；参数配置在 .env.train。'; exit 0 ;;
+    --resume) RESUME=true; shift ;;
+    --help) echo '用法：bash train_gripper.sh [--resume] [训练参数]；参数在本文件顶部配置区。'; exit 0 ;;
   esac
 fi
-config_file="${TRAIN_CONFIG:-${REPO_ROOT}/.env.train}"
-if [[ -f "${config_file}" ]]; then
-  set -a
-  source "${config_file}"
-  set +a
-fi
-if [[ -z "${DATA_DIRS:-}${DATA_DIR:-}" ]]; then
-  echo "请复制 .env.train.example 为 .env.train，填写 LeRobot 数据路径。" >&2
-  exit 2
-fi
-
-exp_name="${EXP_NAME:-chip_new_data_100k}"
-run_dir="${RUN_DIR:-${REPO_ROOT}/checkpoints/${exp_name}}"
-steps="${NUM_TRAIN_STEPS:-100000}"
-if [[ ! "${steps}" =~ ^[1-9][0-9]*$ ]]; then
-  echo "NUM_TRAIN_STEPS 必须是正整数。" >&2
-  exit 2
-fi
-export VTLA_CHECKPOINT_DIR="${VTLA_CHECKPOINT_DIR:-${run_dir}/vla/${CONFIG_NAME:-dynamic_rtc_refiner}/${exp_name}/$((steps - 1))}"
-export OUTPUT_DIR="${OUTPUT_DIR:-${run_dir}/gripper}"
-export CACHE_DIR="${CACHE_DIR:-${run_dir}/gripper_cache}"
-export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
-IFS=',' read -r -a visible_devices <<< "${CUDA_VISIBLE_DEVICES}"
-export GPUS_PER_NODE="${GPUS_PER_NODE:-${#visible_devices[@]}}"
-export BATCH_SIZE="${GRIPPER_BATCH_SIZE:-${BATCH_SIZE:-320}}"
-export EPOCHS="${GRIPPER_EPOCHS:-${EPOCHS:-100}}"
-export RESUME="${RESUME:-false}"
-if [[ "${resume_requested}" == true ]]; then export RESUME=true; fi
-if [[ "${DRY_RUN:-false}" != true && "${RESUME}" == true && ! -f "${OUTPUT_DIR}/last.pt" ]]; then
-  echo "续训权重不存在：${OUTPUT_DIR}/last.pt。请保持原来的 RUN_DIR 或 OUTPUT_DIR。" >&2
-  exit 2
-fi
-if [[ "${DRY_RUN:-false}" != true && ! -f "${VTLA_CHECKPOINT_DIR}/model.safetensors" ]]; then
-  echo "VLA 权重不存在：${VTLA_CHECKPOINT_DIR}。请先完成 VLA 训练，或设置 VTLA_CHECKPOINT_DIR。" >&2
-  exit 2
+export DATA_DIRS="$(IFS=,; printf '%s' "${DATASET_DIRS[*]}")"
+export CUDA_VISIBLE_DEVICES="${GPU_IDS}"
+IFS=',' read -r -a gpu_list <<< "${GPU_IDS}"
+export GPUS_PER_NODE="${#gpu_list[@]}"
+export VTLA_CHECKPOINT_DIR OUTPUT_DIR CACHE_DIR BATCH_SIZE EPOCHS
+export NUM_WORKERS VLM_BATCH_SIZE CACHE_WORKERS CPU_THREADS RESUME
+export OPENPI_DATA_HOME="${OPENPI_DATA_HOME:-/workspace/mnt/lingao/checkpoints/pretrained/openpi}"
+if [[ "${DRY_RUN:-false}" != true ]]; then
+  if [[ "${RESUME}" == true && ! -f "${OUTPUT_DIR}/last.pt" ]]; then
+    echo "续训权重不存在：${OUTPUT_DIR}/last.pt。请检查本文件的 OUTPUT_DIR。" >&2
+    exit 2
+  fi
+  if [[ ! -f "${VTLA_CHECKPOINT_DIR}/model.safetensors" ]]; then
+    echo "VLA 权重不存在：${VTLA_CHECKPOINT_DIR}。请先完成 VLA 训练，或修改本文件的 VLA_STEP / VTLA_CHECKPOINT_DIR。" >&2
+    exit 2
+  fi
 fi
 exec bash scripts/train_gripper.sh "$@"

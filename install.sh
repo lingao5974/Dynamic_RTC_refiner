@@ -13,4 +13,4 @@ fi
 "${python_bin}" -m pip install --index-url "${package_index}" --upgrade pip
 "${python_bin}" -m pip install --index-url "${package_index}" -r requirements.txt
 "${python_bin}" scripts/install_transformers.py
-echo "安装完成。填写 .env.train 后，运行 bash train_vla.sh 或 bash train_gripper.sh。"
+echo "安装完成。修改根目录 compute_norm_stats.sh、train_vla.sh、train_gripper.sh 顶部配置区后运行。"

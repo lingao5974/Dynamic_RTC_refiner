@@ -1,12 +1,35 @@
 #!/usr/bin/env bash
+# 首次训练：bash train_vla.sh；断点续训：bash train_vla.sh --resume
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${REPO_ROOT}"
-resume_requested=false
+
+# ==================== 配置区 ====================
+DATASET_DIRS=(
+  "/workspace/mnt/lingao/data/sl_tactile/sl_tactile_change/1208_chip_SL01"
+  "/workspace/mnt/lingao/data/sl_tactile/sl_tactile_change/1208_chip_SL02"
+  "/workspace/mnt/lingao/data/sl_tactile/sl_tactile_change/1209_chip_SL01"
+  "/workspace/mnt/lingao/data/sl_tactile/sl_tactile_change/1209_chip_SL02"
+)
+# 沿用现有目录以恢复 5000 检查点；目录中的 b184 是历史名称。
+RUN_DIR="/workspace/mnt/lingao/checkpoints/dynamic_rtc_refiner/chip_1208_1209_sl01_sl02_b184_100k_20261210_220326"
+EXP_NAME="chip_1208_1209_sl01_sl02_b240_100k"
+INITIAL_CHECKPOINT="/workspace/mnt/lingao/checkpoints/vtla_fs/from_code/ftp/ftp1/daimon_tactile_rtc_v17_chip_hold_30k/29999"
+GPU_IDS="0,1,2,3,4,5,6,7"
+BATCH_SIZE=240                 # 全部 GPU 合计；8 卡时每卡 30
+NUM_TRAIN_STEPS=100000         # 总训练步数，包含续训前已经完成的步数
+NUM_WORKERS=4                 # 每张卡的数据加载进程数
+LOG_INTERVAL=10
+SAVE_INTERVAL=1000
+VAL_INTERVAL=1000
+VAL_RATIO=0.01
+RESUME=false                  # 或直接使用 --resume
+# ==================== 执行区 ====================
+
 if [[ "$#" -gt 0 ]]; then
   case "$1" in
-    --resume) resume_requested=true ;;
-    --help) echo '用法：bash train_vla.sh [--resume]；参数配置在 .env.train。'; exit 0 ;;
+    --resume) RESUME=true ;;
+    --help) echo '用法：bash train_vla.sh [--resume]；参数在本文件顶部配置区。'; exit 0 ;;
     *) echo '用法：bash train_vla.sh [--resume]' >&2; exit 2 ;;
   esac
   shift
@@ -15,47 +38,39 @@ if [[ "$#" -ne 0 ]]; then
   echo '用法：bash train_vla.sh [--resume]' >&2
   exit 2
 fi
-config_file="${TRAIN_CONFIG:-${REPO_ROOT}/.env.train}"
-if [[ -f "${config_file}" ]]; then
-  set -a
-  source "${config_file}"
-  set +a
-fi
-if [[ -z "${DATA_DIRS:-}${DATA_DIR:-}" ]]; then
-  echo "请复制 .env.train.example 为 .env.train，填写数据和初始权重路径。" >&2
-  exit 2
-fi
-
-export EXP_NAME="${EXP_NAME:-chip_new_data_100k}"
-export RUN_DIR="${RUN_DIR:-${REPO_ROOT}/checkpoints/${EXP_NAME}}"
-export ASSETS_BASE_DIR="${ASSETS_BASE_DIR:-${RUN_DIR}/assets}"
-export CHECKPOINT_BASE_DIR="${CHECKPOINT_BASE_DIR:-${RUN_DIR}/vla}"
-export NUM_TRAIN_STEPS="${NUM_TRAIN_STEPS:-100000}"
-export BATCH_SIZE="${VLA_BATCH_SIZE:-${BATCH_SIZE:-184}}"
-export RESUME="${RESUME:-false}"
-if [[ "${resume_requested}" == true ]]; then export RESUME=true; fi
+export DATA_DIRS="$(IFS=,; printf '%s' "${DATASET_DIRS[*]}")"
+export CUDA_VISIBLE_DEVICES="${GPU_IDS}"
+IFS=',' read -r -a gpu_list <<< "${GPU_IDS}"
+export NUM_GPUS="${#gpu_list[@]}"
+export CONFIG_NAME=dynamic_rtc_refiner REPO_ID=daimon_tactile_rtc
+export ASSETS_BASE_DIR="${RUN_DIR}/assets"
+export CHECKPOINT_BASE_DIR="${RUN_DIR}/vla"
+export EXP_NAME BATCH_SIZE NUM_TRAIN_STEPS NUM_WORKERS
+export LOG_INTERVAL SAVE_INTERVAL VAL_INTERVAL VAL_RATIO RESUME
+export OPENPI_DATA_HOME="${OPENPI_DATA_HOME:-/workspace/mnt/lingao/checkpoints/pretrained/openpi}"
 if [[ "${RESUME}" == true ]]; then
-  # The experiment checkpoint supplies weights and optimizer on resume.
   unset PYTORCH_WEIGHT_PATH VLM_PRETRAINED_PATH
+else
+  export PYTORCH_WEIGHT_PATH="${INITIAL_CHECKPOINT}"
 fi
 
-checkpoint_dir="${CHECKPOINT_BASE_DIR}/${CONFIG_NAME:-dynamic_rtc_refiner}/${EXP_NAME}"
-norm_dir="${ASSETS_BASE_DIR}/${CONFIG_NAME:-dynamic_rtc_refiner}/${REPO_ID:-daimon_tactile_rtc}"
+checkpoint_dir="${CHECKPOINT_BASE_DIR}/${CONFIG_NAME}/${EXP_NAME}"
+norm_dir="${ASSETS_BASE_DIR}/${CONFIG_NAME}/${REPO_ID}"
 if [[ "${DRY_RUN:-false}" != true ]]; then
   if [[ ! -f "${norm_dir}/norm_params_snapshot.json" ]]; then
-    echo "缺少归一化统计：${norm_dir}。请先执行 bash compute_norm_stats.sh。" >&2
+    echo '缺少归一化统计。请先检查两个脚本的数据配置，再执行 bash compute_norm_stats.sh。' >&2
     exit 2
   fi
-  if [[ -n "${PYTORCH_WEIGHT_PATH:-}" && ! -e "${PYTORCH_WEIGHT_PATH}" ]]; then
-    echo "初始权重路径不存在：${PYTORCH_WEIGHT_PATH}。请修改 .env.train。" >&2
+  if [[ "${RESUME}" != true && -n "${INITIAL_CHECKPOINT}" && ! -e "${INITIAL_CHECKPOINT}" ]]; then
+    echo "初始权重不存在：${INITIAL_CHECKPOINT}。请修改本文件的 INITIAL_CHECKPOINT。" >&2
     exit 2
   fi
   if [[ -d "${checkpoint_dir}" && "${RESUME}" != true && "${OVERWRITE:-false}" != true ]]; then
-    echo "实验目录已存在：${checkpoint_dir}。请更换 EXP_NAME，或使用原实验的续训设置。" >&2
+    echo '实验目录已存在。继续训练请执行 bash train_vla.sh --resume；新实验请修改 RUN_DIR / EXP_NAME。' >&2
     exit 2
   fi
   if [[ "${RESUME}" == true && ! -d "${checkpoint_dir}" ]]; then
-    echo "续训实验不存在：${checkpoint_dir}。请保持原来的 RUN_DIR 和 EXP_NAME。" >&2
+    echo "续训实验不存在：${checkpoint_dir}。请检查本文件的 RUN_DIR / EXP_NAME。" >&2
     exit 2
   fi
 fi

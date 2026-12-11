@@ -15,6 +15,8 @@ description: Maintain VLA v17 tactile VLA training, normalization, staged denois
 
 对外项目名为 Dynamic RTC Refiner，配置名及输出目录前缀为 `dynamic_rtc_refiner`，模型 Python 标识符使用 VLA。改名不改变 state_dict 参数键、动作布局版本或归一化语义。旧配置名和旧服务标识仅作为读取兼容别名保留。
 
+论文候选命名集中保存在根目录 [PAPER_NAME.md](../../../PAPER_NAME.md)，推荐简称 DTR（Dynamic Tactile Refiner），英文标题包含 Real-Time Chunking 和 Vision-Language-Action Policies。用户目前只要求保存候选名称，未要求据此修改现有项目名、配置名、仓库名或 checkpoint 路径。
+
 根脚本通过 INITIAL_CHECKPOINT 选择新实验的初始模型，当前指向已有 29999 权重；清空该项才随机初始化。Python 配置的 `VLM_PRETRAINED_PATH` 只初始化图文骨干：通过 `read_vlm_state` 严格校验全部 VLM 键和形状，再加载至 PaliGemma 内部模型；动作专家、触觉专家、触觉编码器与适配层保留随机初始化。它不能和任务 checkpoint 或 RESUME 同时使用。训练日志必须记录实际初始化模式，不能将加载旧任务权重的微调称为从头训练。
 
 “继承旧模型，在新数据上从头计步”对应根脚本 `INITIAL_CHECKPOINT=<old checkpoint>`，执行区将其传为 `PYTORCH_WEIGHT_PATH`，配合 `RESUME=false`、`load_optimizer_from_weight_path=False`，新建实验，优化器与 global_step 从零开始；不会随机重置已加载的 VLM、动作专家或触觉参数。使用新数据的归一化，并在运行说明中写清楚初始化 checkpoint 和计步起点，避免和全随机初始化、原实验断点续训混淆。

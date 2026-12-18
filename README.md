@@ -2,6 +2,24 @@
 
 分段触觉 VLA 训练、RTC 异步动作更新和独立夹爪修复。
 
+## 模型权重、数据集与采集工具
+
+| 资源 | 仓库 | 用途 |
+| --- | --- | --- |
+| 模型权重 | [lingao1/Dynamic_RTC_Refiner](https://modelscope.cn/models/lingao1/Dynamic_RTC_Refiner) | 下载 `base/` 目录，用检查点 `100000` 初始化微调 |
+| 视触觉数据集 | [lingao1/iflytek_piper_daimon_tactile](https://modelscope.cn/datasets/lingao1/iflytek_piper_daimon_tactile) | 获取操作示范、批次索引和抓薯片样例 |
+| 遥操作与数据采集 | [lingao5974/sl_tactile_teleop](https://github.com/lingao5974/sl_tactile_teleop) | 遥操作机械臂并采集视触觉示范 |
+| 数据打包程序 | [lingao5974/tactile_lerobot](https://github.com/lingao5974/tactile_lerobot) | 将采集的数据打包为 LeRobot 格式 |
+
+主权重位于 `base/model.safetensors`，两个触觉编码器位于 `base/hpt_tokenizer/`。微调时请保留 `base/` 下的全部 5 个文件，并将 `train_vla.sh` 的 `INITIAL_CHECKPOINT` 设为本地 `base/` 目录。首次微调设置 `RESUME=false`，用目标数据重新计算归一化统计。
+
+如需自行采集和打包数据，可分别克隆以下两个仓库。
+
+```bash
+git clone https://github.com/lingao5974/sl_tactile_teleop.git
+git clone https://github.com/lingao5974/tactile_lerobot.git
+```
+
 ## 安装
 
 Linux + NVIDIA GPU，使用 Conda。在仓库根目录执行：

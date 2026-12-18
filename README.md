@@ -1,5 +1,7 @@
 # Dynamic RTC Refiner
 
+**简体中文** · [English](./README_EN.md)
+
 分段触觉 VLA 训练、RTC 异步动作更新和独立夹爪修复。
 
 ## 模型权重、数据集与采集工具
